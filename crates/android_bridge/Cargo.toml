@@ -1,0 +1,25 @@
+[package]
+name = "android_bridge"
+description = "Exposes rtsp_camera to the Android app through BoltFFI"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+boltffi = "0.32"
+log = "0.4"
+rtsp_camera = { path = "../rtsp_camera" }
+thiserror = "2"
+tracing = { version = "0.1", features = ["log"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15.1"
+
+# Links the generated JNI code; see build.rs.
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true

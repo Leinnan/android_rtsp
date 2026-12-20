@@ -1,0 +1,13 @@
+/target
+.DS_Store
+
+# Android build output
+/android/.gradle
+/android/.kotlin
+/android/.idea
+/android/build
+/android/app/build
+/android/local.properties
+# Written by build-android.sh
+/android/generated
+/android/app/src/main/jniLibs

@@ -1,0 +1,13 @@
+[package]
+name = "android_bridge"
+
+[cargo.command_args]
+generate = ["--locked"]
+
+[targets.android]
+output = "../../android/generated"
+# Matches minSdk in android/app/build.gradle.kts.
+min_sdk = 26
+
+[targets.android.kotlin]
+package = "com.crayen.rtspcamera.bridge"

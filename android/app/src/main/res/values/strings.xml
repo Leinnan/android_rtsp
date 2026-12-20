@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RTSP Camera</string>
+
+    <string name="start">Start camera</string>
+    <string name="stop">Stop camera</string>
+    <string name="starting">Starting…</string>
+    <string name="stopping">Stopping…</string>
+    <string name="preview_off">The camera is off</string>
+
+    <string name="address">Address</string>
+    <string name="username">Username</string>
+    <string name="password">Password</string>
+    <string name="copy_item">Copy %1$s</string>
+    <string name="show_password">Show or hide the password</string>
+    <string name="show_qr">Show as QR code</string>
+    <string name="qr_note">This code contains the password.</string>
+    <string name="close">Close</string>
+    <string name="torch">Torch</string>
+    <string name="switch_camera">Switch camera</string>
+    <string name="no_network">Not connected to a local network. Join Wi-Fi to let viewers connect.</string>
+    <string name="onvif_note">Viewers that support ONVIF can find “%1$s” on this network (port %2$d).</string>
+    <plurals name="viewers">
+        <item quantity="one">%d viewer</item>
+        <item quantity="other">%d viewers</item>
+    </plurals>
+    <string name="no_viewers">No viewers</string>
+    <string name="someone_talks">A viewer is talking</string>
+
+    <string name="error_permission">The app needs the camera permission. Allow it in the phone\'s app settings.</string>
+    <string name="open_app_settings">Open app settings</string>
+    <string name="error_port">Port %1$d is used by another app. Choose another port in the settings.</string>
+    <string name="error_no_camera">This phone has no usable camera.</string>
+    <string name="error_encoder">The phone cannot encode video with these settings. Try a lower resolution.</string>
+    <string name="error_other">The camera could not start: %1$s</string>
+    <string name="warning_camera_busy">Another app is using the camera. Video continues when it is free.</string>
+    <string name="warning_camera">The camera reported a problem (code %1$d).</string>
+    <string name="warning_microphone">No sound: the microphone is not available.</string>
+
+    <string name="settings">Settings</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="restart_note">Saving while the camera is on disconnects its viewers for a moment.</string>
+    <string name="camera_name">Camera name</string>
+    <string name="resolution">Resolution</string>
+    <string name="frame_rate">Frames per second</string>
+    <string name="bitrate">Video quality (Mbit/s)</string>
+    <string name="orientation">Picture orientation</string>
+    <string name="orientation_auto">As held at start</string>
+    <string name="orientation_portrait">Portrait</string>
+    <string name="orientation_landscape">Landscape</string>
+    <string name="orientation_landscape_flipped">Landscape, flipped</string>
+    <string name="microphone">Microphone</string>
+    <string name="microphone_detail">Send sound to viewers</string>
+    <string name="talkback">Talkback</string>
+    <string name="talkback_detail">Let viewers talk through the phone\'s speaker</string>
+    <string name="discovery">Discovery</string>
+    <string name="discovery_detail">Let ONVIF viewers find the camera</string>
+    <string name="port">RTSP port</string>
+    <string name="port_invalid">Use 1024–65535, except 2020, 8000 and 8080</string>
+    <string name="required">Required</string>
+
+    <string name="channel_camera">Camera running</string>
+    <string name="notification_title">Camera is on</string>
+    <string name="notification_no_network">Waiting for a network</string>
+</resources>

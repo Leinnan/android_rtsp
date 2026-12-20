@@ -1,0 +1,39 @@
+[package]
+name = "rtsp_camera"
+description = "A network camera server: RTSP, ONVIF, snapshots and talkback for frames encoded elsewhere"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+if-addrs = "0.13"
+md-5 = "0.10"
+parking_lot = "0.12"
+quick-xml = "0.38"
+rand = "0.9"
+rtsp-types = "0.2"
+sha1 = "0.10"
+socket2 = "0.6"
+thiserror = "2"
+time = { version = "0.3", features = ["parsing", "formatting"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+digest_auth = "0.3"
+futures = "0.3"
+retina = "0.4.22"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[lints]
+workspace = true
+
+[[example]]
+name = "fake_camera"
+path = "examples/fake_camera/main.rs"

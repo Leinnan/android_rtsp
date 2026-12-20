@@ -1,0 +1,134 @@
+package com.crayen.rtspcamera
+
+import android.content.Context
+import android.os.Build
+import androidx.core.content.edit
+import java.security.SecureRandom
+import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+enum class Lens { BACK, FRONT }
+
+/** Picture sizes, as encoders name them. Widths are multiples of 16. */
+enum class Resolution(val label: String, val long: Int, val short: Int) {
+    SD("480p", 848, 480),
+    HD("720p", 1280, 720),
+    FULL_HD("1080p", 1920, 1080),
+}
+
+/** How the phone is mounted. [rotation] is in degrees, as in `Surface.ROTATION_*`. */
+enum class PictureOrientation(val rotation: Int?) {
+    AUTO(null),
+    PORTRAIT(0),
+    LANDSCAPE(90),
+    LANDSCAPE_FLIPPED(270),
+}
+
+data class Settings(
+    val uuid: String,
+    val name: String,
+    val username: String,
+    val password: String,
+    val port: Int = 8554,
+    val lens: Lens = Lens.BACK,
+    val torch: Boolean = false,
+    val resolution: Resolution = Resolution.HD,
+    val fps: Int = 30,
+    val bitrate: Int = 2_500_000,
+    val orientation: PictureOrientation = PictureOrientation.AUTO,
+    val microphone: Boolean = true,
+    val talkback: Boolean = true,
+    val discovery: Boolean = true,
+) {
+    /** What cannot change without restarting the stream. */
+    val stream: Settings get() = copy(lens = Lens.BACK, torch = false)
+
+    companion object {
+        val FPS_CHOICES = listOf(15, 24, 30)
+        val BITRATE_CHOICES = listOf(1_000_000, 2_500_000, 5_000_000, 8_000_000)
+
+        /** Other ports are taken by ONVIF or closed to apps. */
+        fun isPortAllowed(port: Int) = port in 1024..65535 && port !in listOf(2020, 8000, 8080)
+    }
+}
+
+/** The app's settings, kept in private storage. */
+class SettingsStore private constructor(context: Context) {
+    private val preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+    private val state = MutableStateFlow(load())
+    val settings: StateFlow<Settings> = state.asStateFlow()
+
+    init {
+        // Keeps what was generated on first launch.
+        save(state.value)
+    }
+
+    fun update(change: (Settings) -> Settings) {
+        val changed = change(state.value)
+        state.value = changed
+        save(changed)
+    }
+
+    private fun load(): Settings {
+        val defaults = Settings(
+            uuid = UUID.randomUUID().toString(),
+            name = Build.MODEL,
+            username = "admin",
+            password = randomPassword(),
+        )
+        return with(preferences) {
+            defaults.copy(
+                uuid = getString("uuid", null) ?: defaults.uuid,
+                name = getString("name", null) ?: defaults.name,
+                username = getString("username", null) ?: defaults.username,
+                password = getString("password", null) ?: defaults.password,
+                port = getInt("port", defaults.port),
+                lens = enumOf(getString("lens", null), defaults.lens),
+                resolution = enumOf(getString("resolution", null), defaults.resolution),
+                fps = getInt("fps", defaults.fps),
+                bitrate = getInt("bitrate", defaults.bitrate),
+                orientation = enumOf(getString("orientation", null), defaults.orientation),
+                microphone = getBoolean("microphone", defaults.microphone),
+                talkback = getBoolean("talkback", defaults.talkback),
+                discovery = getBoolean("discovery", defaults.discovery),
+            )
+        }
+    }
+
+    /** The torch is not kept: it should not come on by itself. */
+    private fun save(settings: Settings) = preferences.edit {
+        putString("uuid", settings.uuid)
+        putString("name", settings.name)
+        putString("username", settings.username)
+        putString("password", settings.password)
+        putInt("port", settings.port)
+        putString("lens", settings.lens.name)
+        putString("resolution", settings.resolution.name)
+        putInt("fps", settings.fps)
+        putInt("bitrate", settings.bitrate)
+        putString("orientation", settings.orientation.name)
+        putBoolean("microphone", settings.microphone)
+        putBoolean("talkback", settings.talkback)
+        putBoolean("discovery", settings.discovery)
+    }
+
+    companion object {
+        @Volatile private var instance: SettingsStore? = null
+
+        fun get(context: Context): SettingsStore = instance ?: synchronized(this) {
+            instance ?: SettingsStore(context.applicationContext).also { instance = it }
+        }
+
+        private inline fun <reified T : Enum<T>> enumOf(name: String?, default: T): T =
+            enumValues<T>().find { it.name == name } ?: default
+
+        private fun randomPassword(): String {
+            // Without characters that are easily confused when typed.
+            val alphabet = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+            val random = SecureRandom()
+            return String(CharArray(12) { alphabet[random.nextInt(alphabet.length)] })
+        }
+    }
+}

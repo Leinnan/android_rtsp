@@ -1,0 +1,317 @@
+//! ONVIF device and media service calls.
+
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+
+use quick_xml::events::Event;
+
+use super::{DEVICE_PATH, MEDIA_PATH, SNAPSHOT_PATH};
+use crate::auth::UsernameToken;
+use crate::hub::{Formats, VideoFormat};
+use crate::server::Context;
+use crate::session::STREAM_PATH;
+
+/// The camera's only media profile.
+const PROFILE: &str = "main";
+
+const ENVELOPE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:ter="http://www.onvif.org/ver10/error" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body>"#;
+const ENVELOPE_END: &str = "</s:Body></s:Envelope>";
+
+/// One SOAP request.
+#[derive(Default)]
+pub struct Call {
+    /// Local name of the element in the body.
+    pub operation: String,
+    /// WS-Security login, when one was sent.
+    pub token: Option<UsernameToken>,
+    profile: Option<String>,
+}
+
+impl Call {
+    /// Reads a request; `None` when it is not XML with a SOAP body.
+    pub fn parse(xml: &str) -> Option<Self> {
+        let mut reader = quick_xml::Reader::from_str(xml);
+        let mut path: Vec<String> = Vec::new();
+        let mut call = Self::default();
+        loop {
+            let event = reader.read_event().ok()?;
+            match &event {
+                Event::Start(element) | Event::Empty(element) => {
+                    let name = String::from_utf8_lossy(element.local_name().as_ref()).into_owned();
+                    if call.operation.is_empty() && path.last().is_some_and(|last| last == "Body") {
+                        call.operation.clone_from(&name);
+                    }
+                    if name == "UsernameToken" {
+                        call.token = Some(UsernameToken::default());
+                    }
+                    if matches!(event, Event::Start(_)) {
+                        path.push(name);
+                    }
+                }
+                Event::End(_) => {
+                    path.pop();
+                }
+                Event::Text(text) => {
+                    let text = text.decode().ok()?;
+                    call.text(path.last().map_or("", String::as_str), &text);
+                }
+                // `&amp;` and the like arrive on their own.
+                Event::GeneralRef(entity) => {
+                    let text = match entity.resolve_char_ref().ok()? {
+                        Some(character) => character.to_string(),
+                        None => {
+                            let name = entity.decode().ok()?;
+                            quick_xml::escape::resolve_predefined_entity(&name)?.to_string()
+                        }
+                    };
+                    call.text(path.last().map_or("", String::as_str), &text);
+                }
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        (!call.operation.is_empty()).then_some(call)
+    }
+
+    fn text(&mut self, element: &str, text: &str) {
+        if element == "ProfileToken" {
+            self.profile.get_or_insert_default().push_str(text);
+        }
+        if let Some(token) = &mut self.token {
+            match element {
+                "Username" => token.username.push_str(text),
+                "Password" => token.digest.push_str(text),
+                "Nonce" => token.nonce.push_str(text),
+                "Created" => token.created.push_str(text),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Answers a call from a client that reached the camera at `local`.
+/// Returns whether it succeeded, and the envelope.
+pub fn respond(context: &Context, call: &Call, local: SocketAddr) -> (bool, String) {
+    let formats = context.hub.formats();
+    let device_name = escape(&context.config.name);
+    let device_url = format!("http://{local}{DEVICE_PATH}");
+    let media_url = format!("http://{local}{MEDIA_PATH}");
+    let wrong_profile = call
+        .profile
+        .as_deref()
+        .is_some_and(|profile| profile.trim() != PROFILE);
+    if wrong_profile {
+        return fault("Sender", "InvalidArgVal", "NoProfile", "No such profile");
+    }
+
+    let (service, body) = match call.operation.as_str() {
+        "GetSystemDateAndTime" => ("tds", date_and_time(time::OffsetDateTime::now_utc())),
+        "GetDeviceInformation" => {
+            let config = &context.config;
+            (
+                "tds",
+                format!(
+                    "<tds:Manufacturer>{}</tds:Manufacturer><tds:Model>{}</tds:Model><tds:FirmwareVersion>{}</tds:FirmwareVersion><tds:SerialNumber>{}</tds:SerialNumber><tds:HardwareId>{}</tds:HardwareId>",
+                    escape(&config.manufacturer),
+                    escape(&config.model),
+                    escape(&config.version),
+                    config.uuid.simple(),
+                    escape(&config.model),
+                ),
+            )
+        }
+        "GetCapabilities" => (
+            "tds",
+            format!(
+                "<tds:Capabilities><tt:Device><tt:XAddr>{device_url}</tt:XAddr></tt:Device><tt:Media><tt:XAddr>{media_url}</tt:XAddr><tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>false</tt:RTP_TCP><tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP></tt:StreamingCapabilities></tt:Media></tds:Capabilities>"
+            ),
+        ),
+        "GetServices" => {
+            let services = [
+                ("http://www.onvif.org/ver10/device/wsdl", &device_url),
+                ("http://www.onvif.org/ver10/media/wsdl", &media_url),
+            ];
+            let mut body = String::new();
+            for (namespace, url) in services {
+                let _ = write!(
+                    body,
+                    "<tds:Service><tds:Namespace>{namespace}</tds:Namespace><tds:XAddr>{url}</tds:XAddr><tds:Version><tt:Major>2</tt:Major><tt:Minor>0</tt:Minor></tds:Version></tds:Service>"
+                );
+            }
+            ("tds", body)
+        }
+        "GetScopes" => {
+            let mut body = String::new();
+            for scope in super::discovery::scopes(&context.config) {
+                let _ = write!(
+                    body,
+                    "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>{scope}</tt:ScopeItem></tds:Scopes>"
+                );
+            }
+            ("tds", body)
+        }
+        "GetHostname" => (
+            "tds",
+            format!(
+                "<tds:HostnameInformation><tt:FromDHCP>false</tt:FromDHCP><tt:Name>{device_name}</tt:Name></tds:HostnameInformation>"
+            ),
+        ),
+        "GetProfiles" => ("trt", profile("Profiles", context, &formats)),
+        "GetProfile" => ("trt", profile("Profile", context, &formats)),
+        "GetVideoSources" => (
+            "trt",
+            video_format(&formats).map_or_else(String::new, |video| {
+                format!(
+                    r#"<trt:VideoSources token="video"><tt:Framerate>{}</tt:Framerate>{}</trt:VideoSources>"#,
+                    video.fps,
+                    resolution(video)
+                )
+            }),
+        ),
+        "GetAudioSources" => (
+            "trt",
+            formats.audio.map_or_else(String::new, |audio| {
+                format!(
+                    r#"<trt:AudioSources token="microphone"><tt:Channels>{}</tt:Channels></trt:AudioSources>"#,
+                    audio.channels
+                )
+            }),
+        ),
+        "GetAudioOutputs" => {
+            let speaker = r#"<trt:AudioOutputs token="speaker"/>"#;
+            let body = if context.config.talkback { speaker } else { "" };
+            ("trt", body.to_string())
+        }
+        "GetStreamUri" => {
+            let address = SocketAddr::new(local.ip(), context.rtsp_port);
+            ("trt", media_uri(&format!("rtsp://{address}/{STREAM_PATH}")))
+        }
+        "GetSnapshotUri" => ("trt", media_uri(&format!("http://{local}{SNAPSHOT_PATH}"))),
+        _ => {
+            return fault(
+                "Receiver",
+                "ActionNotSupported",
+                "NotSupported",
+                "This camera does not support the call",
+            );
+        }
+    };
+    let name = &call.operation;
+    (
+        true,
+        format!(
+            "{ENVELOPE}<{service}:{name}Response>{body}</{service}:{name}Response>{ENVELOPE_END}"
+        ),
+    )
+}
+
+fn fault(code: &str, subcode: &str, detail: &str, reason: &str) -> (bool, String) {
+    (
+        false,
+        format!(
+            r#"{ENVELOPE}<s:Fault><s:Code><s:Value>s:{code}</s:Value><s:Subcode><s:Value>ter:{subcode}</s:Value><s:Subcode><s:Value>ter:{detail}</s:Value></s:Subcode></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">{reason}</s:Text></s:Reason></s:Fault>{ENVELOPE_END}"#
+        ),
+    )
+}
+
+fn video_format(formats: &Formats) -> Option<VideoFormat> {
+    formats.video.as_ref().map(|(format, _)| *format)
+}
+
+fn resolution(video: VideoFormat) -> String {
+    format!(
+        "<tt:Resolution><tt:Width>{}</tt:Width><tt:Height>{}</tt:Height></tt:Resolution>",
+        video.width, video.height
+    )
+}
+
+fn media_uri(uri: &str) -> String {
+    format!(
+        "<trt:MediaUri><tt:Uri>{uri}</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT0S</tt:Timeout></trt:MediaUri>"
+    )
+}
+
+fn profile(element: &str, context: &Context, formats: &Formats) -> String {
+    const MULTICAST: &str = "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address><tt:Port>0</tt:Port><tt:TTL>0</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast><tt:SessionTimeout>PT60S</tt:SessionTimeout>";
+    let mut xml =
+        format!(r#"<trt:{element} token="{PROFILE}" fixed="true"><tt:Name>Main</tt:Name>"#);
+    if let Some(video) = video_format(formats) {
+        let _ = write!(
+            xml,
+            r#"<tt:VideoSourceConfiguration token="video"><tt:Name>Camera</tt:Name><tt:UseCount>1</tt:UseCount><tt:SourceToken>video</tt:SourceToken><tt:Bounds x="0" y="0" width="{}" height="{}"/></tt:VideoSourceConfiguration>"#,
+            video.width, video.height
+        );
+    }
+    if formats.audio.is_some() {
+        xml.push_str(r#"<tt:AudioSourceConfiguration token="microphone"><tt:Name>Microphone</tt:Name><tt:UseCount>1</tt:UseCount><tt:SourceToken>microphone</tt:SourceToken></tt:AudioSourceConfiguration>"#);
+    }
+    if let Some(video) = video_format(formats) {
+        let _ = write!(
+            xml,
+            r#"<tt:VideoEncoderConfiguration token="h264"><tt:Name>H264</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>H264</tt:Encoding>{}<tt:Quality>5</tt:Quality><tt:RateControl><tt:FrameRateLimit>{fps}</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval><tt:BitrateLimit>{}</tt:BitrateLimit></tt:RateControl><tt:H264><tt:GovLength>{fps}</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>{MULTICAST}</tt:VideoEncoderConfiguration>"#,
+            resolution(video),
+            video.bitrate / 1000,
+            fps = video.fps,
+        );
+    }
+    if let Some(audio) = &formats.audio {
+        let _ = write!(
+            xml,
+            r#"<tt:AudioEncoderConfiguration token="aac"><tt:Name>AAC</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>AAC</tt:Encoding><tt:Bitrate>64</tt:Bitrate><tt:SampleRate>{}</tt:SampleRate>{MULTICAST}</tt:AudioEncoderConfiguration>"#,
+            audio.sample_rate_hz / 1000
+        );
+    }
+    if context.config.talkback {
+        xml.push_str(r#"<tt:Extension><tt:AudioOutputConfiguration token="speaker"><tt:Name>Speaker</tt:Name><tt:UseCount>1</tt:UseCount><tt:OutputToken>speaker</tt:OutputToken><tt:OutputLevel>100</tt:OutputLevel></tt:AudioOutputConfiguration><tt:AudioDecoderConfiguration token="g711"><tt:Name>G711</tt:Name><tt:UseCount>1</tt:UseCount></tt:AudioDecoderConfiguration></tt:Extension>"#);
+    }
+    let _ = write!(xml, "</trt:{element}>");
+    xml
+}
+
+fn date_and_time(now: time::OffsetDateTime) -> String {
+    format!(
+        "<tds:SystemDateAndTime><tt:DateTimeType>NTP</tt:DateTimeType><tt:DaylightSavings>false</tt:DaylightSavings><tt:TimeZone><tt:TZ>UTC0</tt:TZ></tt:TimeZone><tt:UTCDateTime><tt:Time><tt:Hour>{}</tt:Hour><tt:Minute>{}</tt:Minute><tt:Second>{}</tt:Second></tt:Time><tt:Date><tt:Year>{}</tt:Year><tt:Month>{}</tt:Month><tt:Day>{}</tt:Day></tt:Date></tt:UTCDateTime></tds:SystemDateAndTime>",
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    )
+}
+
+/// Escapes text for XML, dropping characters XML cannot carry.
+pub fn escape(text: &str) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    quick_xml::escape::escape(&clean).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_operation_login_and_profile() {
+        let call = Call::parse(
+            r#"<?xml version="1.0"?><e:Envelope xmlns:e="x"><e:Header><w:Security><w:UsernameToken>
+            <w:Username>a&amp;b&#99;</w:Username><w:Password Type="d">dig</w:Password>
+            <w:Nonce>bm9uY2U=</w:Nonce><u:Created>2026-01-01T00:00:00Z</u:Created>
+            </w:UsernameToken></w:Security></e:Header>
+            <e:Body><trt:GetStreamUri><trt:ProfileToken>main</trt:ProfileToken></trt:GetStreamUri></e:Body></e:Envelope>"#,
+        )
+        .unwrap();
+        assert_eq!(call.operation, "GetStreamUri");
+        assert_eq!(call.profile.as_deref(), Some("main"));
+        let token = call.token.unwrap();
+        assert_eq!(token.username, "a&bc");
+        assert_eq!(token.digest, "dig");
+        assert_eq!(token.created, "2026-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn rejects_what_is_not_a_soap_call() {
+        assert!(Call::parse("hello").is_none());
+        assert!(Call::parse("<a><b></a>").is_none());
+        assert!(Call::parse("<Envelope><Body/></Envelope>").is_none());
+    }
+}
