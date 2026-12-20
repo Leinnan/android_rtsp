@@ -497,6 +497,12 @@ async fn onvif_leads_to_the_stream() {
     let clock = soap("<a:GetSystemDateAndTime/>");
     let (status, _, _) = http(&camera, "POST", "/onvif/device_service", "", &clock).await;
     assert_eq!(status, 200, "the clock needs no login");
+
+    let (status, _, _) = http(&camera, "POST", "/onvif/device_service", "", "").await;
+    assert_eq!(
+        status, 401,
+        "curl asks for the challenge with an empty call"
+    );
 }
 
 #[tokio::test]

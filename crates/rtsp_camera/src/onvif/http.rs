@@ -96,7 +96,13 @@ async fn answer(context: &Context, request: Request<Incoming>, local: SocketAddr
             };
             let body = body.to_bytes();
             let Some(call) = std::str::from_utf8(&body).ok().and_then(Call::parse) else {
-                return empty(StatusCode::BAD_REQUEST);
+                // Some clients, curl among them, leave the body out until
+                // they have the login challenge.
+                return if login == Verdict::Granted {
+                    empty(StatusCode::BAD_REQUEST)
+                } else {
+                    unauthorized(context, login).await
+                };
             };
             // Clients need the camera's clock before they can log in with
             // WS-Security.
