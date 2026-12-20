@@ -12,6 +12,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, watch};
 
 use crate::auth::Login;
+use crate::control::CameraControl;
 use crate::h264::ParameterSets;
 use crate::hub::{AudioFormat, Hub, VideoFormat};
 use crate::snapshot::Snapshots;
@@ -48,6 +49,8 @@ pub struct CameraConfig {
     pub talkback: bool,
     /// Whether sound will follow, so early viewers wait for it.
     pub audio: bool,
+    /// What viewers may change, in the order they see it.
+    pub controls: Vec<CameraControl>,
 }
 
 /// What the server needs from the app. Calls come from server threads and
@@ -60,6 +63,9 @@ pub trait CameraHost: Send + Sync + 'static {
     /// Someone starts or stops talking; while they do, play
     /// [`CameraServer::read_talkback`].
     fn talkback_changed(&self, talking: bool);
+    /// A viewer asks for one of [`CameraConfig::controls`]. Returns whether
+    /// the camera will do it.
+    fn control(&self, control: CameraControl) -> bool;
     /// The number of viewers changed.
     fn viewers_changed(&self, viewers: u32);
 }

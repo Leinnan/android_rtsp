@@ -15,7 +15,7 @@ use retina::client::{
     Credentials, PlayOptions, Session, SessionOptions, SetupOptions, TcpTransportOptions, Transport,
 };
 use retina::codec::{CodecItem, ParametersRef};
-use rtsp_camera::{CameraConfig, CameraHost, CameraServer, Uuid};
+use rtsp_camera::{CameraConfig, CameraControl, CameraHost, CameraServer, Uuid};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -52,6 +52,11 @@ impl CameraHost for Host {
         }
     }
 
+    /// Only the rear camera is available.
+    fn control(&self, control: CameraControl) -> bool {
+        control == CameraControl::RearCamera
+    }
+
     fn viewers_changed(&self, viewers: u32) {
         self.viewers.store(viewers, Ordering::SeqCst);
     }
@@ -71,6 +76,7 @@ fn config() -> CameraConfig {
         discovery: false,
         talkback: true,
         audio: true,
+        controls: vec![CameraControl::RearCamera, CameraControl::FlashOn],
     }
 }
 
@@ -491,4 +497,52 @@ async fn onvif_leads_to_the_stream() {
     let clock = soap("<a:GetSystemDateAndTime/>");
     let (status, _, _) = http(&camera, "POST", "/onvif/device_service", "", &clock).await;
     assert_eq!(status, 200, "the clock needs no login");
+}
+
+#[tokio::test]
+async fn controls_are_offered_as_presets() {
+    let camera = camera();
+    let call = async |service: &str, operation: &str| {
+        let path = format!("/onvif/{service}_service");
+        let (status, body) = http_logged_in(&camera, "POST", &path, &soap(operation)).await;
+        (status, String::from_utf8(body).unwrap())
+    };
+    let (_, xml) = call("device", "<a:GetCapabilities/>").await;
+    assert!(xml.contains("/onvif/ptz_service</tt:XAddr>"), "{xml}");
+    let (_, xml) = call("media", "<a:GetProfiles/>").await;
+    assert!(xml.contains("<tt:PTZConfiguration "), "{xml}");
+    let (_, xml) = call("ptz", "<a:GetNodes/>").await;
+    assert!(
+        xml.contains("<tt:MaximumNumberOfPresets>2</tt:MaximumNumberOfPresets>"),
+        "{xml}"
+    );
+    let (_, xml) = call("ptz", "<a:GetPresets/>").await;
+    assert!(xml.contains("<tt:Name>Rear camera</tt:Name>"), "{xml}");
+    assert!(!xml.contains("Front camera"), "{xml}");
+
+    let recall = async |token: &str| {
+        let preset = format!(
+            "<a:GotoPreset><a:ProfileToken>main</a:ProfileToken><a:PresetToken>{token}</a:PresetToken></a:GotoPreset>"
+        );
+        call("ptz", &preset).await
+    };
+    assert_eq!(recall("rear").await.0, 200);
+    let (status, xml) = recall("flash-on").await;
+    assert_eq!(status, 500, "the app refused");
+    assert!(xml.contains("Flash on is not available"), "{xml}");
+    assert_eq!(recall("front").await.0, 500, "not offered");
+    for fixed in ["<a:SetPreset/>", "<a:RemovePreset/>", "<a:ContinuousMove/>"] {
+        assert_eq!(call("ptz", fixed).await.0, 500, "{fixed}");
+    }
+}
+
+#[tokio::test]
+async fn a_camera_without_controls_has_no_ptz_service() {
+    let camera = idle_camera(CameraConfig {
+        controls: Vec::new(),
+        ..config()
+    });
+    let path = "/onvif/device_service";
+    let (_, body) = http_logged_in(&camera, "POST", path, &soap("<a:GetCapabilities/>")).await;
+    assert!(!String::from_utf8(body).unwrap().contains("PTZ"));
 }

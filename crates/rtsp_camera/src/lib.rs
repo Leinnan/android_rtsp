@@ -3,6 +3,7 @@
 //! talkback sound.
 
 mod auth;
+mod control;
 mod h264;
 mod hub;
 mod onvif;
@@ -13,6 +14,7 @@ mod session;
 mod snapshot;
 mod talkback;
 
+pub use control::CameraControl;
 pub use hub::{AudioFormat, MAX_VIEWERS, VideoFormat};
 pub use server::{CameraConfig, CameraHost, CameraServer, StartError};
 pub use session::STREAM_PATH;

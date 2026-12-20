@@ -1,11 +1,11 @@
-//! ONVIF device and media service calls.
+//! ONVIF device, media and PTZ service calls.
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 
 use quick_xml::events::Event;
 
-use super::{DEVICE_PATH, MEDIA_PATH, SNAPSHOT_PATH};
+use super::{DEVICE_PATH, MEDIA_PATH, PTZ_PATH, SNAPSHOT_PATH};
 use crate::auth::UsernameToken;
 use crate::hub::{Formats, VideoFormat};
 use crate::server::Context;
@@ -14,7 +14,7 @@ use crate::session::STREAM_PATH;
 /// The camera's only media profile.
 const PROFILE: &str = "main";
 
-const ENVELOPE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:ter="http://www.onvif.org/ver10/error" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body>"#;
+const ENVELOPE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:ter="http://www.onvif.org/ver10/error" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tptz="http://www.onvif.org/ver20/ptz/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema"><s:Body>"#;
 const ENVELOPE_END: &str = "</s:Body></s:Envelope>";
 
 /// One SOAP request.
@@ -25,6 +25,7 @@ pub struct Call {
     /// WS-Security login, when one was sent.
     pub token: Option<UsernameToken>,
     profile: Option<String>,
+    preset: String,
 }
 
 impl Call {
@@ -77,6 +78,9 @@ impl Call {
         if element == "ProfileToken" {
             self.profile.get_or_insert_default().push_str(text);
         }
+        if element == "PresetToken" {
+            self.preset.push_str(text);
+        }
         if let Some(token) = &mut self.token {
             match element {
                 "Username" => token.username.push_str(text),
@@ -96,6 +100,8 @@ pub fn respond(context: &Context, call: &Call, local: SocketAddr) -> (bool, Stri
     let device_name = escape(&context.config.name);
     let device_url = format!("http://{local}{DEVICE_PATH}");
     let media_url = format!("http://{local}{MEDIA_PATH}");
+    let ptz_url = format!("http://{local}{PTZ_PATH}");
+    let has_controls = !context.config.controls.is_empty();
     let wrong_profile = call
         .profile
         .as_deref()
@@ -120,17 +126,27 @@ pub fn respond(context: &Context, call: &Call, local: SocketAddr) -> (bool, Stri
                 ),
             )
         }
-        "GetCapabilities" => (
-            "tds",
-            format!(
-                "<tds:Capabilities><tt:Device><tt:XAddr>{device_url}</tt:XAddr></tt:Device><tt:Media><tt:XAddr>{media_url}</tt:XAddr><tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>false</tt:RTP_TCP><tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP></tt:StreamingCapabilities></tt:Media></tds:Capabilities>"
-            ),
-        ),
+        "GetCapabilities" => {
+            let ptz = if has_controls {
+                format!("<tt:PTZ><tt:XAddr>{ptz_url}</tt:XAddr></tt:PTZ>")
+            } else {
+                String::new()
+            };
+            (
+                "tds",
+                format!(
+                    "<tds:Capabilities><tt:Device><tt:XAddr>{device_url}</tt:XAddr></tt:Device><tt:Media><tt:XAddr>{media_url}</tt:XAddr><tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>false</tt:RTP_TCP><tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP></tt:StreamingCapabilities></tt:Media>{ptz}</tds:Capabilities>"
+                ),
+            )
+        }
         "GetServices" => {
-            let services = [
+            let mut services = vec![
                 ("http://www.onvif.org/ver10/device/wsdl", &device_url),
                 ("http://www.onvif.org/ver10/media/wsdl", &media_url),
             ];
+            if has_controls {
+                services.push(("http://www.onvif.org/ver20/ptz/wsdl", &ptz_url));
+            }
             let mut body = String::new();
             for (namespace, url) in services {
                 let _ = write!(
@@ -187,14 +203,11 @@ pub fn respond(context: &Context, call: &Call, local: SocketAddr) -> (bool, Stri
             ("trt", media_uri(&format!("rtsp://{address}/{STREAM_PATH}")))
         }
         "GetSnapshotUri" => ("trt", media_uri(&format!("http://{local}{SNAPSHOT_PATH}"))),
-        _ => {
-            return fault(
-                "Receiver",
-                "ActionNotSupported",
-                "NotSupported",
-                "This camera does not support the call",
-            );
-        }
+        operation if has_controls => match ptz(context, operation, call.preset.trim()) {
+            Ok(body) => ("tptz", body),
+            Err(fault) => return fault,
+        },
+        _ => return not_supported(),
     };
     let name = &call.operation;
     (
@@ -202,6 +215,65 @@ pub fn respond(context: &Context, call: &Call, local: SocketAddr) -> (bool, Stri
         format!(
             "{ENVELOPE}<{service}:{name}Response>{body}</{service}:{name}Response>{ENVELOPE_END}"
         ),
+    )
+}
+
+/// PTZ calls. Nothing moves: the node has no movement spaces, only presets
+/// that cannot be changed.
+fn ptz(context: &Context, operation: &str, preset: &str) -> Result<String, (bool, String)> {
+    let controls = &context.config.controls;
+    Ok(match operation {
+        "GetNodes" | "GetNode" => format!(
+            r#"<tptz:PTZNode token="controls" FixedHomePosition="false"><tt:Name>Controls</tt:Name><tt:SupportedPTZSpaces/><tt:MaximumNumberOfPresets>{}</tt:MaximumNumberOfPresets><tt:HomeSupported>false</tt:HomeSupported></tptz:PTZNode>"#,
+            controls.len()
+        ),
+        "GetConfigurations" | "GetConfiguration" => ptz_configuration("tptz"),
+        "GetConfigurationOptions" => "<tptz:PTZConfigurationOptions><tt:Spaces/><tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT1S</tt:Max></tt:PTZTimeout></tptz:PTZConfigurationOptions>".into(),
+        "GetPresets" => {
+            let mut body = String::new();
+            for control in controls {
+                let _ = write!(
+                    body,
+                    r#"<tptz:Preset token="{}"><tt:Name>{}</tt:Name></tptz:Preset>"#,
+                    control.token(),
+                    control.name()
+                );
+            }
+            body
+        }
+        "GotoPreset" => {
+            let Some(control) = controls.iter().find(|control| control.token() == preset) else {
+                return Err(fault("Sender", "InvalidArgVal", "NoToken", "No such preset"));
+            };
+            if !context.host.control(*control) {
+                return Err(fault(
+                    "Receiver",
+                    "Action",
+                    "NotAvailable",
+                    &format!("{} is not available with the camera in use", control.name()),
+                ));
+            }
+            String::new()
+        }
+        "SetPreset" | "RemovePreset" => {
+            return Err(fault("Receiver", "Action", "FixedPreset", "The presets are fixed"));
+        }
+        _ => return Err(not_supported()),
+    })
+}
+
+fn ptz_configuration(namespace: &str) -> String {
+    format!(
+        r#"<{namespace}:PTZConfiguration token="controls"><tt:Name>Controls</tt:Name><tt:UseCount>1</tt:UseCount><tt:NodeToken>controls</tt:NodeToken></{namespace}:PTZConfiguration>"#
+    )
+}
+
+fn not_supported() -> (bool, String) {
+    fault(
+        "Receiver",
+        "ActionNotSupported",
+        "NotSupported",
+        "This camera does not support the call",
     )
 }
 
@@ -260,6 +332,9 @@ fn profile(element: &str, context: &Context, formats: &Formats) -> String {
             r#"<tt:AudioEncoderConfiguration token="aac"><tt:Name>AAC</tt:Name><tt:UseCount>1</tt:UseCount><tt:Encoding>AAC</tt:Encoding><tt:Bitrate>64</tt:Bitrate><tt:SampleRate>{}</tt:SampleRate>{MULTICAST}</tt:AudioEncoderConfiguration>"#,
             audio.sample_rate_hz / 1000
         );
+    }
+    if !context.config.controls.is_empty() {
+        xml.push_str(&ptz_configuration("tt"));
     }
     if context.config.talkback {
         xml.push_str(r#"<tt:Extension><tt:AudioOutputConfiguration token="speaker"><tt:Name>Speaker</tt:Name><tt:UseCount>1</tt:UseCount><tt:OutputToken>speaker</tt:OutputToken><tt:OutputLevel>100</tt:OutputLevel></tt:AudioOutputConfiguration><tt:AudioDecoderConfiguration token="g711"><tt:Name>G711</tt:Name><tt:UseCount>1</tt:UseCount></tt:AudioDecoderConfiguration></tt:Extension>"#);

@@ -39,6 +39,24 @@ pub struct CameraSettings {
     pub talkback: bool,
     /// Whether sound will follow.
     pub audio: bool,
+    /// Whether viewers may switch between a rear and a front camera.
+    pub both_lenses: bool,
+    /// Whether viewers may turn a flash on and off.
+    pub flash: bool,
+}
+
+/// What a viewer asks the camera to do.
+#[boltffi::data]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraControl {
+    /// Stream from the camera on the back.
+    RearCamera,
+    /// Stream from the camera on the screen side.
+    FrontCamera,
+    /// Turn the flash on as a lamp.
+    FlashOn,
+    /// Turn the flash off.
+    FlashOff,
 }
 
 /// Why the camera could not start.
@@ -68,6 +86,8 @@ pub trait CameraDelegate: Send + Sync {
     fn on_snapshot_needed(&self, id: u64);
     /// Someone started or stopped talking.
     fn on_talkback_changed(&self, talking: bool);
+    /// A viewer asks for `control`. Returns whether the camera will do it.
+    fn on_control(&self, control: CameraControl) -> bool;
     /// The number of viewers changed.
     fn on_viewers_changed(&self, viewers: u32);
 }
@@ -85,6 +105,15 @@ impl camera::CameraHost for Host {
 
     fn talkback_changed(&self, talking: bool) {
         self.0.on_talkback_changed(talking);
+    }
+
+    fn control(&self, control: camera::CameraControl) -> bool {
+        self.0.on_control(match control {
+            camera::CameraControl::RearCamera => CameraControl::RearCamera,
+            camera::CameraControl::FrontCamera => CameraControl::FrontCamera,
+            camera::CameraControl::FlashOn => CameraControl::FlashOn,
+            camera::CameraControl::FlashOff => CameraControl::FlashOff,
+        })
     }
 
     fn viewers_changed(&self, viewers: u32) {
@@ -133,6 +162,19 @@ impl CameraBridge {
                         detail: error.to_string(),
                     },
                 )?;
+        let mut controls = Vec::new();
+        if settings.both_lenses {
+            controls.extend([
+                camera::CameraControl::RearCamera,
+                camera::CameraControl::FrontCamera,
+            ]);
+        }
+        if settings.flash {
+            controls.extend([
+                camera::CameraControl::FlashOn,
+                camera::CameraControl::FlashOff,
+            ]);
+        }
         let config = camera::CameraConfig {
             name: settings.name,
             manufacturer: settings.manufacturer,
@@ -146,6 +188,7 @@ impl CameraBridge {
             discovery: settings.discovery,
             talkback: settings.talkback,
             audio: settings.audio,
+            controls,
         };
         let server =
             camera::CameraServer::start(config, Arc::new(Host(delegate))).map_err(|error| {

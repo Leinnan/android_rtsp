@@ -3,6 +3,7 @@ package com.crayen.rtspcamera
 import android.content.Context
 import android.os.Build
 import androidx.core.content.edit
+import com.crayen.rtspcamera.bridge.CameraControl
 import java.security.SecureRandom
 import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,10 +66,28 @@ class SettingsStore private constructor(context: Context) {
         save(state.value)
     }
 
+    /** The screens and viewers may both change settings, on different threads. */
+    @Synchronized
     fun update(change: (Settings) -> Settings) {
         val changed = change(state.value)
         state.value = changed
         save(changed)
+    }
+
+    /** Does what a viewer asked for. Returns whether it is possible. */
+    @Synchronized
+    fun apply(control: CameraControl): Boolean {
+        // Switching to the front camera turns the flash off.
+        if (control == CameraControl.FLASH_ON && state.value.lens == Lens.FRONT) return false
+        update {
+            when (control) {
+                CameraControl.REAR_CAMERA -> it.copy(lens = Lens.BACK)
+                CameraControl.FRONT_CAMERA -> it.copy(lens = Lens.FRONT, torch = false)
+                CameraControl.FLASH_ON -> it.copy(torch = true)
+                CameraControl.FLASH_OFF -> it.copy(torch = false)
+            }
+        }
+        return true
     }
 
     private fun load(): Settings {

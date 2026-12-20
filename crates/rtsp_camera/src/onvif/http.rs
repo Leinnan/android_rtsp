@@ -15,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use super::soap::{self, Call};
-use super::{DEVICE_PATH, MEDIA_PATH, SNAPSHOT_PATH};
+use super::{DEVICE_PATH, MEDIA_PATH, PTZ_PATH, SNAPSHOT_PATH};
 use crate::auth::Verdict;
 use crate::server::Context;
 
@@ -90,7 +90,7 @@ async fn answer(context: &Context, request: Request<Incoming>, local: SocketAddr
                 None => empty(StatusCode::SERVICE_UNAVAILABLE),
             }
         }
-        (&Method::POST, DEVICE_PATH | MEDIA_PATH) => {
+        (&Method::POST, DEVICE_PATH | MEDIA_PATH | PTZ_PATH) => {
             let Ok(body) = Limited::new(request.into_body(), MAX_BODY).collect().await else {
                 return empty(StatusCode::PAYLOAD_TOO_LARGE);
             };
@@ -117,7 +117,9 @@ async fn answer(context: &Context, request: Request<Incoming>, local: SocketAddr
             };
             reply(status, "application/soap+xml; charset=utf-8", xml)
         }
-        (_, SNAPSHOT_PATH | DEVICE_PATH | MEDIA_PATH) => empty(StatusCode::METHOD_NOT_ALLOWED),
+        (_, SNAPSHOT_PATH | DEVICE_PATH | MEDIA_PATH | PTZ_PATH) => {
+            empty(StatusCode::METHOD_NOT_ALLOWED)
+        }
         _ => empty(StatusCode::NOT_FOUND),
     }
 }

@@ -9,7 +9,7 @@ mod sample;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use rtsp_camera::{CameraConfig, CameraHost, CameraServer, STREAM_PATH, Uuid};
+use rtsp_camera::{CameraConfig, CameraControl, CameraHost, CameraServer, STREAM_PATH, Uuid};
 
 struct Host(std::sync::OnceLock<Weak<CameraServer>>);
 
@@ -24,6 +24,11 @@ impl CameraHost for Host {
 
     fn talkback_changed(&self, talking: bool) {
         println!("talkback: {}", if talking { "started" } else { "stopped" });
+    }
+
+    fn control(&self, control: CameraControl) -> bool {
+        println!("control: {control:?}");
+        true
     }
 
     fn viewers_changed(&self, viewers: u32) {
@@ -52,6 +57,12 @@ fn main() {
         discovery: true,
         talkback: true,
         audio: true,
+        controls: vec![
+            CameraControl::RearCamera,
+            CameraControl::FrontCamera,
+            CameraControl::FlashOn,
+            CameraControl::FlashOff,
+        ],
     };
     let server = CameraServer::start(config, Arc::clone(&host) as Arc<dyn CameraHost>)
         .expect("the camera starts");

@@ -20,6 +20,7 @@ import androidx.camera.lifecycle.awaitInstance
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.crayen.rtspcamera.bridge.CameraBridge
+import com.crayen.rtspcamera.bridge.CameraControl
 import com.crayen.rtspcamera.bridge.CameraDelegate
 import com.crayen.rtspcamera.bridge.CameraError
 import com.crayen.rtspcamera.bridge.CameraSettings
@@ -79,6 +80,8 @@ class CameraSession(
             CameraState.current.update { it.copy(talking = talking) }
         }
 
+        override fun onControl(control: CameraControl) = SettingsStore.get(context).apply(control)
+
         override fun onViewersChanged(viewers: UInt) {
             CameraState.current.update { it.copy(viewers = viewers.toInt()) }
         }
@@ -114,6 +117,8 @@ class CameraSession(
     private fun isGranted(permission: String) =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
+    private fun hasFeature(name: String) = context.packageManager.hasSystemFeature(name)
+
     private fun startServer(withSound: Boolean) {
         bridge = try {
             CameraBridge(
@@ -129,6 +134,9 @@ class CameraSession(
                     discovery = settings.discovery,
                     talkback = settings.talkback,
                     audio = withSound,
+                    bothLenses = hasFeature(PackageManager.FEATURE_CAMERA) &&
+                        hasFeature(PackageManager.FEATURE_CAMERA_FRONT),
+                    flash = hasFeature(PackageManager.FEATURE_CAMERA_FLASH),
                 ),
                 delegate,
             )

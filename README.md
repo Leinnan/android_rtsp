@@ -7,6 +7,7 @@ RTSP can watch it: open_wihaister, VLC, ffmpeg, network video recorders.
 - Found by ONVIF apps ("Find cameras" in open_wihaister)
 - Snapshots
 - Talkback: viewers can speak through the phone's loudspeaker
+- Viewers can switch between the rear and front camera, and use the flash
 - Always needs a login; a password is generated on first start
 - Keeps running with the screen off
 
@@ -25,6 +26,18 @@ Needs Android 8 or newer.
 The picture is turned to match how the phone is held when the camera starts.
 If it was lying flat or is moved later, choose the orientation in the settings,
 or stop and start the camera.
+
+### Cameras and flash from a viewer
+
+The app offers these as ONVIF presets: **Rear camera**, **Front camera**,
+**Flash on** and **Flash off**. In open_wihaister they are in the camera
+controls, under presets. Other ONVIF programs list them as PTZ presets. The
+same buttons are in the app, and both stay in step.
+
+- One camera streams at a time. Viewers stay connected while it changes.
+- The flash belongs to the rear camera. "Flash on" is refused while the front
+  camera is in use, and switching to the front camera turns the flash off.
+- The presets are fixed: they cannot be renamed, added to or deleted.
 
 | Port | Use |
 |---|---|
