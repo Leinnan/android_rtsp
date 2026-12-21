@@ -1,7 +1,11 @@
+<img src="assets/icon.png" width="72" height="72" alt="RTSP Camera icon" align="left" />
+
 # RTSP Camera for Android
 
 Turns an Android phone into an ordinary network camera. Anything that plays
 RTSP can watch it: open_wihaister, VLC, ffmpeg, network video recorders.
+
+<br clear="left" />
 
 - H.264 video, with AAC sound from the microphone
 - Found by ONVIF apps ("Find cameras" in open_wihaister)

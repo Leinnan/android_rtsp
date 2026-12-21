@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer lens ring -->
+    <path
+        android:pathData="M33.00,58.00 A16.00,16.00 0 1,0 65.00,58.00 A16.00,16.00 0 1,0 33.00,58.00 Z"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="4.5" />
+
+    <!-- Lens pupil dot -->
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M44.80,58.00 A4.20,4.20 0 1,0 53.20,58.00 A4.20,4.20 0 1,0 44.80,58.00 Z" />
+
+    <!-- Live broadcast signal arcs -->
+    <path
+        android:pathData="M53.89,35.01 A23.50,23.50 0 0,1 71.99,53.11"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.8" />
+    <path
+        android:pathData="M56.89,28.54 A30.50,30.50 0 0,1 78.46,50.11"
+        android:strokeColor="#FF000000"
+        android:strokeLineCap="round"
+        android:strokeWidth="3.6" />
+</vector>
