@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class VideoSettings(val width: Int, val height: Int, val fps: Int, val bitrate: Int)
 
@@ -22,6 +23,9 @@ class VideoEncoder(
     private val thread = HandlerThread("video-encoder").apply { start() }
     private val codec: MediaCodec
     val input: Surface
+    @Volatile var active: Boolean = true
+    @Volatile private var released = false
+    private val failed = AtomicBoolean(false)
 
     init {
         var started: MediaCodec? = null
@@ -60,9 +64,9 @@ class VideoEncoder(
             )
             setInteger(MediaFormat.KEY_BIT_RATE, settings.bitrate)
             setInteger(MediaFormat.KEY_FRAME_RATE, settings.fps)
-            // Viewers can only start on a keyframe, and some cache no more
-            // than 64 frames.
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // Viewers can only start on a keyframe; new and lagging viewers
+            // already trigger an immediate sync frame via requestKeyframe().
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             if (Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             if (evenBitrate) {
@@ -102,14 +106,17 @@ class VideoEncoder(
             try {
                 val buffer = codec.getOutputBuffer(index)
                 if (buffer != null && info.size > 0) {
-                    val data = ByteArray(info.size)
-                    buffer.position(info.offset)
-                    buffer.get(data)
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
-                        onConfig(data)
-                    } else {
-                        val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
-                        onFrame(info.presentationTimeUs, keyframe, data)
+                    val isConfig = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+                    if (isConfig || active) {
+                        val data = ByteArray(info.size)
+                        buffer.position(info.offset)
+                        buffer.get(data)
+                        if (isConfig) {
+                            onConfig(data)
+                        } else {
+                            val keyframe = info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0
+                            onFrame(info.presentationTimeUs, keyframe, data)
+                        }
                     }
                 }
                 codec.releaseOutputBuffer(index, false)
@@ -120,22 +127,27 @@ class VideoEncoder(
         }
 
         override fun onError(codec: MediaCodec, error: MediaCodec.CodecException) {
-            onFailure(error)
+            if (!released && failed.compareAndSet(false, true)) onFailure(error)
         }
 
         override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) = Unit
     }
 
     fun requestKeyframe() {
-        runCatching {
+        try {
             codec.setParameters(
                 Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) },
             )
+        } catch (_: IllegalStateException) {
         }
     }
 
     fun release() {
-        runCatching { codec.stop() }
+        released = true
+        try {
+            codec.stop()
+        } catch (_: IllegalStateException) {
+        }
         codec.release()
         input.release()
         thread.quitSafely()

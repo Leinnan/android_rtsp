@@ -33,9 +33,18 @@ if [[ "$installed" != "$locked" ]]; then
     exit 1
 fi
 
+if ! command -v cargo-ndk >/dev/null 2>&1; then
+    echo "error: cargo-ndk is needed (cargo install cargo-ndk)" >&2
+    exit 1
+fi
+
 if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
-    ANDROID_NDK_HOME="$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -1)"
+    ANDROID_NDK_HOME="$(find "$sdk/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort -V | tail -1 || true)"
+    if [[ -z "$ANDROID_NDK_HOME" ]]; then
+        echo "error: ANDROID_NDK_HOME is not set and no NDK was found under $sdk/ndk" >&2
+        exit 1
+    fi
     export ANDROID_NDK_HOME
 fi
 

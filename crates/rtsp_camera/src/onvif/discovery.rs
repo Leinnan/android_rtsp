@@ -1,9 +1,10 @@
 //! WS-Discovery: answers the multicast probes ONVIF clients send to find
 //! cameras.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quick_xml::events::Event;
 use tokio::net::UdpSocket;
@@ -16,6 +17,7 @@ const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const PORT: u16 = 3702;
 /// How often to join the group again, which covers network changes.
 const REJOIN_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_CACHED_PEERS: usize = 128;
 
 /// Answers probes until the server stops.
 pub async fn run(context: Arc<Context>, http_port: u16) {
@@ -26,11 +28,16 @@ pub async fn run(context: Arc<Context>, http_port: u16) {
             return;
         }
     };
+    let scopes = scopes(&context.config).join(" ");
     let mut rejoin = tokio::time::interval(REJOIN_INTERVAL);
     let mut buffer = vec![0; 64 * 1024];
+    let mut routes: HashMap<IpAddr, (IpAddr, Instant)> = HashMap::new();
     loop {
         tokio::select! {
-            _ = rejoin.tick() => join_everywhere(&socket),
+            _ = rejoin.tick() => {
+                join_everywhere(&socket);
+                routes.clear();
+            }
             received = socket.recv_from(&mut buffer) => {
                 let Ok((length, from)) = received else {
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -42,11 +49,26 @@ pub async fn run(context: Arc<Context>, http_port: u16) {
                 else {
                     continue;
                 };
-                let Some(ip) = address_towards(from).await else {
-                    continue;
+                let now = Instant::now();
+                let cached = routes
+                    .get(&from.ip())
+                    .filter(|(_, expires)| *expires > now)
+                    .map(|(ip, _)| *ip);
+                let ip = match cached {
+                    Some(ip) => ip,
+                    None => {
+                        let Some(ip) = address_towards(from).await else {
+                            continue;
+                        };
+                        if routes.len() >= MAX_CACHED_PEERS {
+                            routes.clear();
+                        }
+                        routes.insert(from.ip(), (ip, now + REJOIN_INTERVAL));
+                        ip
+                    }
                 };
                 let address = SocketAddr::new(ip, http_port);
-                let answer = probe_match(&context.config, &message_id, address);
+                let answer = probe_match(&context.config, &scopes, &message_id, address);
                 let _ = socket.send_to(answer.as_bytes(), from).await;
             }
         }
@@ -84,26 +106,41 @@ async fn address_towards(peer: SocketAddr) -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip())
 }
 
+#[derive(Clone, Copy)]
+enum ProbeField {
+    None,
+    MessageId,
+    Types,
+}
+
 /// The message ID of a probe that looks for cameras or for anything.
 fn parse_probe(xml: &str) -> Option<String> {
     let mut reader = quick_xml::Reader::from_str(xml);
-    let mut current = Vec::new();
-    let mut message_id = None;
+    let mut field = ProbeField::None;
+    let mut message_id = String::new();
     let mut is_probe = false;
     let mut types = String::new();
     loop {
         match reader.read_event().ok()? {
             Event::Start(element) | Event::Empty(element) => {
-                current = element.local_name().as_ref().to_vec();
-                is_probe |= current == b"Probe";
+                let name = element.local_name();
+                let local = name.as_ref();
+                if local == "Probe" {
+                    is_probe = true;
+                }
+                field = match local {
+                    "MessageID" => ProbeField::MessageId,
+                    "Types" => ProbeField::Types,
+                    _ => ProbeField::None,
+                };
             }
-            Event::End(_) => current.clear(),
+            Event::End(_) => field = ProbeField::None,
             Event::Text(text) => {
-                let text = text.decode().ok()?;
-                match current.as_slice() {
-                    b"MessageID" => message_id = Some(text.trim().to_string()),
-                    b"Types" => types = text.into_owned(),
-                    _ => {}
+                let text = text.as_ref();
+                match field {
+                    ProbeField::MessageId => message_id.push_str(text),
+                    ProbeField::Types => types.push_str(text),
+                    ProbeField::None => {}
                 }
             }
             Event::Eof => break,
@@ -116,7 +153,8 @@ fn parse_probe(xml: &str) -> Option<String> {
         .peekable();
     let wanted = names.peek().is_none()
         || names.any(|name| matches!(name, "NetworkVideoTransmitter" | "Device"));
-    message_id.filter(|_| is_probe && wanted)
+    let trimmed = message_id.trim();
+    (is_probe && wanted && !trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 /// What the camera says about itself in discovery.
@@ -150,13 +188,17 @@ fn percent_encode(text: &str) -> String {
         .collect()
 }
 
-fn probe_match(config: &CameraConfig, relates_to: &str, address: SocketAddr) -> String {
+fn probe_match(
+    config: &CameraConfig,
+    scopes: &str,
+    relates_to: &str,
+    address: SocketAddr,
+) -> String {
     format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>urn:uuid:{}</w:MessageID><w:RelatesTo>{}</w:RelatesTo><w:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</w:To><w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches</w:Action></e:Header><e:Body><d:ProbeMatches><d:ProbeMatch><w:EndpointReference><w:Address>urn:uuid:{}</w:Address></w:EndpointReference><d:Types>dn:NetworkVideoTransmitter</d:Types><d:Scopes>{}</d:Scopes><d:XAddrs>http://{address}{DEVICE_PATH}</d:XAddrs><d:MetadataVersion>1</d:MetadataVersion></d:ProbeMatch></d:ProbeMatches></e:Body></e:Envelope>"#,
+        r#"<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>urn:uuid:{}</w:MessageID><w:RelatesTo>{}</w:RelatesTo><w:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</w:To><w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches</w:Action></e:Header><e:Body><d:ProbeMatches><d:ProbeMatch><w:EndpointReference><w:Address>urn:uuid:{}</w:Address></w:EndpointReference><d:Types>dn:NetworkVideoTransmitter</d:Types><d:Scopes>{scopes}</d:Scopes><d:XAddrs>http://{address}{DEVICE_PATH}</d:XAddrs><d:MetadataVersion>1</d:MetadataVersion></d:ProbeMatch></d:ProbeMatches></e:Body></e:Envelope>"#,
         uuid::Uuid::new_v4(),
         escape(relates_to),
         config.uuid,
-        scopes(config).join(" "),
     )
 }
 
@@ -190,5 +232,11 @@ mod tests {
     #[test]
     fn scope_values_are_percent_encoded() {
         assert_eq!(percent_encode("Kuchnia ł_1"), "Kuchnia%20%C5%82%5F1");
+    }
+
+    #[test]
+    fn parses_split_text_nodes() {
+        let xml = "<e:Envelope><e:Header><w:MessageID>uuid:<!--x-->1</w:MessageID></e:Header><e:Body><d:Probe><d:Types>dn:<!--y-->NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>";
+        assert_eq!(parse_probe(xml), Some("uuid:1".to_string()));
     }
 }

@@ -32,6 +32,7 @@ data class CameraState(
     val width: Int = 0,
     val height: Int = 0,
     val hasTorch: Boolean = false,
+    val hasBothLenses: Boolean = true,
 ) {
     companion object {
         /** Written by [CameraService], shown by the screens. */

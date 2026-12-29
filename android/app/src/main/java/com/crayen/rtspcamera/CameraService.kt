@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -32,11 +33,17 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Keeps the camera running, with the screen off and without the app open. */
 class CameraService : LifecycleService() {
     private var job: Job? = null
-    private var releaseLocks: () -> Unit = {}
+    private var restartJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var hasMicFgsType = false
+    private var lastNotification: Notification? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
@@ -59,7 +66,7 @@ class CameraService : LifecycleService() {
             stopSelf()
             return
         }
-        releaseLocks = acquireLocks()
+        acquireLocks()
         job = lifecycleScope.launch {
             launch { updateNotification() }
             try {
@@ -76,13 +83,36 @@ class CameraService : LifecycleService() {
     private suspend fun run(rotation: Int) {
         val settings = SettingsStore.get(this).settings
         val restarts = MutableStateFlow(0)
+        var consecutiveFailures = 0
+        var firstSession = true
         combine(settings.map { it.stream }.distinctUntilChanged(), restarts, ::Pair)
             .collectLatest { (stream, _) ->
+                restartJob?.cancel()
+                restartJob = null
+                syncMulticastLock(stream.discovery)
+                if (stream.microphone && !hasMicFgsType) {
+                    ensureForeground(includeMicrophone = true)
+                }
+                if (!firstSession) {
+                    CameraState.current.update { it.copy(phase = Phase.STARTING) }
+                }
+                firstSession = false
+                val startedAt = SystemClock.elapsedRealtime()
+                val sessionFailed = AtomicBoolean(false)
                 val session = CameraSession(this, this, stream, rotation) { error ->
+                    if (!sessionFailed.compareAndSet(false, true)) return@CameraSession
                     Log.e(TAG, "The stream broke", error)
                     lifecycleScope.launch {
-                        delay(RESTART_DELAY_MS)
-                        restarts.value++
+                        val uptime = SystemClock.elapsedRealtime() - startedAt
+                        if (uptime >= HEALTHY_UPTIME_MS) consecutiveFailures = 0
+                        val delayMs = (RESTART_DELAY_MS shl consecutiveFailures.coerceAtMost(4))
+                            .coerceAtMost(MAX_RESTART_DELAY_MS)
+                        consecutiveFailures++
+                        restartJob?.cancel()
+                        restartJob = launch {
+                            delay(delayMs)
+                            restarts.value++
+                        }
                     }
                 }
                 try {
@@ -92,8 +122,18 @@ class CameraService : LifecycleService() {
                             settings.map { it.lens to it.torch }.distinctUntilChanged()
                                 .collect(LensAndTorch(session)::apply)
                         }
+                        launch {
+                            combine(
+                                settings.map { it.standbyWhenIdle }.distinctUntilChanged(),
+                                CameraState.current.map { it.viewers > 0 }.distinctUntilChanged(),
+                            ) { standbyWhenIdle, hasViewers ->
+                                standbyWhenIdle && !hasViewers
+                            }.distinctUntilChanged().collect(session::setStandby)
+                        }
                     }
                 } finally {
+                    restartJob?.cancel()
+                    restartJob = null
                     withContext(NonCancellable) { session.stop() }
                 }
             }
@@ -117,6 +157,9 @@ class CameraService : LifecycleService() {
             stopSelf()
             return
         }
+        job = null
+        restartJob?.cancel()
+        restartJob = null
         CameraState.current.update { it.copy(phase = Phase.STOPPING) }
         lifecycleScope.launch {
             running.cancelAndJoin()
@@ -127,6 +170,8 @@ class CameraService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        restartJob?.cancel()
+        restartJob = null
         releaseLocks()
         if (CameraState.current.value.phase != Phase.STOPPED) {
             CameraState.current.value = CameraState()
@@ -137,20 +182,35 @@ class CameraService : LifecycleService() {
     /** The Wi-Fi lock type is deprecated, but its successor needs the screen on. */
     @Suppress("DEPRECATION")
     @SuppressLint("WakelockTimeout")
-    private fun acquireLocks(): () -> Unit {
+    private fun acquireLocks() {
         val wake = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RtspCamera:stream")
         val wifi = applicationContext.getSystemService(WifiManager::class.java)
-        val wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RtspCamera")
-        val multicast = wifi.createMulticastLock("RtspCamera")
+        val lock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "RtspCamera")
         wake.acquire()
-        wifiLock.acquire()
-        multicast.acquire()
-        return {
-            multicast.release()
-            wifiLock.release()
-            wake.release()
+        lock.acquire()
+        wakeLock = wake
+        wifiLock = lock
+        syncMulticastLock(SettingsStore.get(this).settings.value.discovery)
+    }
+
+    private fun syncMulticastLock(enabled: Boolean) {
+        if (enabled && multicastLock == null) {
+            val wifi = applicationContext.getSystemService(WifiManager::class.java)
+            multicastLock = wifi.createMulticastLock("RtspCamera").apply { acquire() }
+        } else if (!enabled && multicastLock != null) {
+            if (multicastLock?.isHeld == true) multicastLock?.release()
+            multicastLock = null
         }
+    }
+
+    private fun releaseLocks() {
+        if (multicastLock?.isHeld == true) multicastLock?.release()
+        multicastLock = null
+        if (wifiLock?.isHeld == true) wifiLock?.release()
+        wifiLock = null
+        if (wakeLock?.isHeld == true) wakeLock?.release()
+        wakeLock = null
     }
 
     private fun enterForeground() {
@@ -158,15 +218,29 @@ class CameraService : LifecycleService() {
             CHANNEL, getString(R.string.channel_camera), NotificationManager.IMPORTANCE_LOW,
         )
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        val microphone = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+        ensureForeground(SettingsStore.get(this).settings.value.microphone)
+    }
+
+    private fun ensureForeground(includeMicrophone: Boolean) {
+        val useMicrophone = includeMicrophone &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         var types = 0
         if (Build.VERSION.SDK_INT >= 30) {
             types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            if (microphone == PackageManager.PERMISSION_GRANTED) {
+            if (useMicrophone) {
                 types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
         }
-        ServiceCompat.startForeground(this, NOTIFICATION, notification(null, 0), types)
+        try {
+            val activeNotification = lastNotification ?: notification(null, 0)
+            ServiceCompat.startForeground(this, NOTIFICATION, activeNotification, types)
+            hasMicFgsType = useMicrophone
+        } catch (error: Exception) {
+            // Upgrading FGS type after start can fail when backgrounded.
+            if (hasMicFgsType || job == null) throw error
+            Log.w(TAG, "Cannot enable microphone foreground service type", error)
+        }
     }
 
     private suspend fun updateNotification() {
@@ -175,7 +249,10 @@ class CameraService : LifecycleService() {
         val port = SettingsStore.get(this).settings.map { it.port }.distinctUntilChanged()
         combine(localAddress(this), port, viewers) { address, rtspPort, count ->
             notification(address?.let { streamAddress(it, rtspPort) }, count)
-        }.collect { manager.notify(NOTIFICATION, it) }
+        }.collect {
+            lastNotification = it
+            manager.notify(NOTIFICATION, it)
+        }
     }
 
     private fun notification(address: String?, viewers: Int): Notification {
@@ -206,6 +283,8 @@ class CameraService : LifecycleService() {
         private const val ACTION_STOP = "stop"
         private const val EXTRA_ROTATION = "rotation"
         private const val RESTART_DELAY_MS = 2_000L
+        private const val MAX_RESTART_DELAY_MS = 30_000L
+        private const val HEALTHY_UPTIME_MS = 15_000L
 
         /** [rotation] is how the phone is held, in degrees from portrait. */
         fun start(context: Context, rotation: Int) {

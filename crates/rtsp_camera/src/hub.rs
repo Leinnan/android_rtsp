@@ -1,12 +1,14 @@
 //! Hands the encoder's frames to every viewer.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 
-use crate::h264::{ParameterSets, picture_nals};
+use crate::h264::{ParameterSets, picture_nal_ranges};
 
 /// Frames one viewer may have waiting: about 1.5 s of video and sound.
 const QUEUE: usize = 120;
@@ -50,7 +52,8 @@ pub struct Formats {
 pub enum Media {
     Video {
         keyframe: bool,
-        nals: Vec<Vec<u8>>,
+        data: Bytes,
+        nals: Vec<Range<usize>>,
         sets: Arc<ParameterSets>,
     },
     Audio(Vec<u8>),
@@ -185,10 +188,16 @@ impl Hub {
 
     /// There will be no sound.
     pub fn no_audio(&self) {
-        self.change_formats(|state| {
-            state.formats.audio = None;
-            state.audio_expected = false;
-        });
+        let mut state = self.state.lock();
+        if !state.audio_expected && state.formats.audio.is_none() {
+            return;
+        }
+        state.formats.audio = None;
+        state.audio_expected = false;
+        state.viewers.clear();
+        self.publish_count(&state);
+        drop(state);
+        self.formats_changed.send_replace(());
     }
 
     pub fn formats(&self) -> Formats {
@@ -248,6 +257,21 @@ impl Hub {
     /// Sends one picture (Annex B) to the viewers. Returns whether someone
     /// now waits for a keyframe because they fell behind.
     pub fn push_video(&self, pts: Duration, keyframe: bool, access_unit: &[u8]) -> bool {
+        {
+            let mut state = self.state.lock();
+            if state.formats.video.is_none() {
+                return false;
+            }
+            if state.viewers.is_empty() {
+                state.last_pts = state.last_pts.max(pts);
+                return false;
+            }
+        }
+        let nals = picture_nal_ranges(access_unit);
+        if nals.is_empty() {
+            return false;
+        }
+        let data = Bytes::copy_from_slice(access_unit);
         let mut state = self.state.lock();
         let Some((_, sets)) = state.formats.video.clone() else {
             return false;
@@ -256,14 +280,11 @@ impl Hub {
             state.last_pts = state.last_pts.max(pts);
             return false;
         }
-        let nals = picture_nals(access_unit);
-        if nals.is_empty() {
-            return false;
-        }
         let frame = state.frame(
             pts,
             Media::Video {
                 keyframe,
+                data,
                 nals,
                 sets,
             },
@@ -362,5 +383,14 @@ mod tests {
             viewer.frames.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn no_audio_is_idempotent() {
+        let hub = hub();
+        let mut viewer = hub.subscribe(false).unwrap();
+        hub.no_audio();
+        hub.push_video(Duration::ZERO, true, KEY);
+        assert!(is_key(&viewer.frames.try_recv().unwrap()));
     }
 }

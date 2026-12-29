@@ -6,6 +6,7 @@ import androidx.core.content.edit
 import com.crayen.rtspcamera.bridge.CameraControl
 import java.security.SecureRandom
 import java.util.UUID
+import kotlin.enums.enumEntries
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,9 +43,11 @@ data class Settings(
     val microphone: Boolean = true,
     val talkback: Boolean = true,
     val discovery: Boolean = true,
+    val keepScreenOn: Boolean = false,
+    val standbyWhenIdle: Boolean = true,
 ) {
     /** What cannot change without restarting the stream. */
-    val stream: Settings get() = copy(lens = Lens.BACK, torch = false)
+    val stream: Settings get() = copy(lens = Lens.BACK, torch = false, keepScreenOn = false, standbyWhenIdle = true)
 
     companion object {
         val FPS_CHOICES = listOf(15, 24, 30)
@@ -69,9 +72,13 @@ class SettingsStore private constructor(context: Context) {
     /** The screens and viewers may both change settings, on different threads. */
     @Synchronized
     fun update(change: (Settings) -> Settings) {
-        val changed = change(state.value)
+        val previous = state.value
+        val changed = change(previous)
         state.value = changed
-        save(changed)
+        // The torch is never persisted, so toggling it needs no disk write.
+        if (changed.copy(torch = false) != previous.copy(torch = false)) {
+            save(changed)
+        }
     }
 
     /** Does what a viewer asked for. Returns whether it is possible. */
@@ -98,20 +105,26 @@ class SettingsStore private constructor(context: Context) {
             password = randomPassword(),
         )
         return with(preferences) {
+            val loadedPort = getInt("port", defaults.port)
+            val loadedFps = getInt("fps", defaults.fps)
+            val loadedBitrate = getInt("bitrate", defaults.bitrate)
             defaults.copy(
                 uuid = getString("uuid", null) ?: defaults.uuid,
                 name = getString("name", null) ?: defaults.name,
                 username = getString("username", null) ?: defaults.username,
                 password = getString("password", null) ?: defaults.password,
-                port = getInt("port", defaults.port),
+                port = loadedPort.takeIf(Settings::isPortAllowed) ?: defaults.port,
                 lens = enumOf(getString("lens", null), defaults.lens),
                 resolution = enumOf(getString("resolution", null), defaults.resolution),
-                fps = getInt("fps", defaults.fps),
-                bitrate = getInt("bitrate", defaults.bitrate),
+                fps = loadedFps.takeIf { it in Settings.FPS_CHOICES } ?: defaults.fps,
+                bitrate = loadedBitrate.takeIf { it in Settings.BITRATE_CHOICES }
+                    ?: defaults.bitrate,
                 orientation = enumOf(getString("orientation", null), defaults.orientation),
                 microphone = getBoolean("microphone", defaults.microphone),
                 talkback = getBoolean("talkback", defaults.talkback),
                 discovery = getBoolean("discovery", defaults.discovery),
+                keepScreenOn = getBoolean("keepScreenOn", defaults.keepScreenOn),
+                standbyWhenIdle = getBoolean("standbyWhenIdle", defaults.standbyWhenIdle),
             )
         }
     }
@@ -131,6 +144,8 @@ class SettingsStore private constructor(context: Context) {
         putBoolean("microphone", settings.microphone)
         putBoolean("talkback", settings.talkback)
         putBoolean("discovery", settings.discovery)
+        putBoolean("keepScreenOn", settings.keepScreenOn)
+        putBoolean("standbyWhenIdle", settings.standbyWhenIdle)
     }
 
     companion object {
@@ -141,7 +156,7 @@ class SettingsStore private constructor(context: Context) {
         }
 
         private inline fun <reified T : Enum<T>> enumOf(name: String?, default: T): T =
-            enumValues<T>().find { it.name == name } ?: default
+            enumEntries<T>().find { it.name == name } ?: default
 
         private fun randomPassword(): String {
             // Without characters that are easily confused when typed.

@@ -25,7 +25,14 @@ class Microphone @RequiresPermission(Manifest.permission.RECORD_AUDIO) construct
     private val echoCanceler: AcousticEchoCanceler?
 
     @Volatile private var running = true
+    @Volatile private var active = true
+    @Volatile private var failed = false
+    private val bufferInfo = MediaCodec.BufferInfo()
     private val thread: Thread
+
+    fun setActive(active: Boolean) {
+        this.active = active
+    }
 
     init {
         val minimum = AudioRecord.getMinBufferSize(
@@ -82,11 +89,18 @@ class Microphone @RequiresPermission(Manifest.permission.RECORD_AUDIO) construct
                     filled += read
                 }
                 if (!running) break
-                encode(samples, clock.next())
-                drain()
+                if (active) {
+                    encode(samples, clock.next())
+                    drain()
+                } else {
+                    clock.skip()
+                }
             }
         } catch (error: Exception) {
-            if (running) onFailure(error)
+            if (running && !failed) {
+                failed = true
+                onFailure(error)
+            }
         }
     }
 
@@ -95,6 +109,11 @@ class Microphone @RequiresPermission(Manifest.permission.RECORD_AUDIO) construct
         private val timestamp = AudioTimestamp()
         private var samples = 0L
         private var expectedNs = 0L
+
+        fun skip() {
+            samples += FRAME
+            expectedNs = 0L
+        }
 
         fun next(): Long {
             val frameNs = FRAME * 1_000_000_000L / SAMPLE_RATE
@@ -107,14 +126,20 @@ class Microphone @RequiresPermission(Manifest.permission.RECORD_AUDIO) construct
             } else {
                 System.nanoTime() - frameNs
             }
-            samples += FRAME
             val difference = measured - expectedNs
-            // Follow the measured time smoothly; jump only when far off.
+            // Follow the measured time smoothly; resync cleanly on start,
+            // standby resume, or large clock jumps.
             val time = if (expectedNs == 0L || abs(difference) > 200_000_000) {
-                measured
+                if (known) {
+                    samples = timestamp.framePosition
+                    timestamp.nanoTime
+                } else {
+                    measured
+                }
             } else {
                 expectedNs + difference / 64
             }
+            samples += FRAME
             expectedNs = time + frameNs
             return time / 1000
         }
@@ -130,9 +155,8 @@ class Microphone @RequiresPermission(Manifest.permission.RECORD_AUDIO) construct
     }
 
     private fun drain() {
-        val info = MediaCodec.BufferInfo()
         while (true) {
-            val index = codec.dequeueOutputBuffer(info, 0)
+            val index = codec.dequeueOutputBuffer(bufferInfo, 0)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 codec.outputFormat.getByteBuffer("csd-0")?.let { config ->
                     onFormat(ByteArray(config.remaining()).also { config.get(it) })
@@ -140,13 +164,13 @@ class Microphone @RequiresPermission(Manifest.permission.RECORD_AUDIO) construct
                 continue
             }
             if (index < 0) return
-            val config = info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
+            val config = bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0
             val buffer = codec.getOutputBuffer(index)
-            if (buffer != null && info.size > 0 && !config) {
-                val data = ByteArray(info.size)
-                buffer.position(info.offset)
+            if (buffer != null && bufferInfo.size > 0 && !config) {
+                val data = ByteArray(bufferInfo.size)
+                buffer.position(bufferInfo.offset)
                 buffer.get(data)
-                onFrame(info.presentationTimeUs, data)
+                onFrame(bufferInfo.presentationTimeUs, data)
             }
             codec.releaseOutputBuffer(index, false)
         }
@@ -154,11 +178,17 @@ class Microphone @RequiresPermission(Manifest.permission.RECORD_AUDIO) construct
 
     fun stop() {
         running = false
-        runCatching { recorder.stop() }
+        try {
+            recorder.stop()
+        } catch (_: IllegalStateException) {
+        }
         thread.join(1000)
         echoCanceler?.release()
         recorder.release()
-        runCatching { codec.stop() }
+        try {
+            codec.stop()
+        } catch (_: IllegalStateException) {
+        }
         codec.release()
         Log.d("Microphone", "stopped")
     }

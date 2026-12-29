@@ -8,7 +8,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
+import android.os.PowerManager
 import android.provider.Settings as SystemSettings
+import android.widget.Toast
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -40,6 +42,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,8 +57,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.crayen.rtspcamera.CameraState
 import com.crayen.rtspcamera.Lens
@@ -78,6 +87,9 @@ fun MainScreen(onStart: () -> Unit, onStop: () -> Unit) {
     val address by addresses.collectAsStateWithLifecycle(initialValue = null)
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showQr by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(address) {
+        if (address == null) showQr = false
+    }
 
     val panel: @Composable (Modifier) -> Unit = { modifier ->
         Column(
@@ -223,7 +235,7 @@ private fun Controls(
                 Symbol(R.drawable.ic_torch, stringResource(R.string.torch))
             }
         }
-        if (running) {
+        if (running && state.hasBothLenses) {
             IconButton(onClick = onSwitchCamera) {
                 Symbol(R.drawable.ic_switch_camera, stringResource(R.string.switch_camera))
             }
@@ -264,22 +276,78 @@ private fun Messages(state: CameraState) {
             Warning.NoMicrophone -> stringResource(R.string.warning_microphone)
             is Warning.Camera -> stringResource(R.string.warning_camera, warning.code)
         }
-        MessageCard(text)
+        MessageCard(text, isWarning = true)
     }
+    if (state.phase == Phase.RUNNING) {
+        BatteryOptimizationTip(context)
+    }
+}
+
+@Composable
+private fun BatteryOptimizationTip(context: Context) {
+    val power = remember(context) { context.getSystemService(PowerManager::class.java) }
+    var ignoring by remember { mutableStateOf(power.isIgnoringBatteryOptimizations(context.packageName)) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, power, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                ignoring = power.isIgnoringBatteryOptimizations(context.packageName)
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    if (!ignoring) {
+        Card(
+            Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            ),
+        ) {
+            Column(Modifier.padding(16.dp)) {
+                Text(stringResource(R.string.battery_tip), style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { openBatteryOptimizationSettings(context) }) {
+                    Text(stringResource(R.string.battery_settings))
+                }
+            }
+        }
+    }
+}
+
+private fun openBatteryOptimizationSettings(context: Context) {
+    runCatching {
+        context.startActivity(Intent(SystemSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    }.onFailure { openAppSettings(context) }
 }
 
 private fun openAppSettings(context: Context) {
     val app = Uri.fromParts("package", context.packageName, null)
-    context.startActivity(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, app))
+    try {
+        context.startActivity(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS, app))
+    } catch (_: Exception) {
+    }
 }
 
 @Composable
-private fun MessageCard(text: String, action: @Composable () -> Unit = {}) {
+private fun MessageCard(
+    text: String,
+    isWarning: Boolean = false,
+    action: @Composable () -> Unit = {},
+) {
     Card(
         Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.errorContainer,
-            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+            containerColor = if (isWarning) {
+                MaterialTheme.colorScheme.surfaceVariant
+            } else {
+                MaterialTheme.colorScheme.errorContainer
+            },
+            contentColor = if (isWarning) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else {
+                MaterialTheme.colorScheme.onErrorContainer
+            },
         ),
     ) {
         Column(Modifier.padding(16.dp)) {
@@ -333,7 +401,13 @@ private fun ConnectionCard(
                 shown = if (showPassword) settings.password else "••••••••",
                 secret = true,
             ) {
-                IconButton(onClick = { showPassword = !showPassword }) {
+                val stateText = stringResource(
+                    if (showPassword) R.string.password_shown else R.string.password_hidden,
+                )
+                IconButton(
+                    onClick = { showPassword = !showPassword },
+                    modifier = Modifier.semantics { stateDescription = stateText },
+                ) {
                     Symbol(R.drawable.ic_show, stringResource(R.string.show_password))
                 }
             }
@@ -381,4 +455,7 @@ private fun copy(context: Context, label: String, value: String, secret: Boolean
             PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
     }
     context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+    if (Build.VERSION.SDK_INT < 33) {
+        Toast.makeText(context, R.string.copied_to_clipboard, Toast.LENGTH_SHORT).show()
+    }
 }

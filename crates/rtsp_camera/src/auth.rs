@@ -64,16 +64,37 @@ impl Login {
         hash.update(self.secret);
         hash.update(secs.to_be_bytes());
         hash.update(self.secret);
-        format!("{secs:x}-{}", hex(&hash.finalize()))
+        let digest = hash.finalize();
+        let hex = encode_hex::<40>(&digest);
+        let hex = std::str::from_utf8(&hex).unwrap_or_default();
+        format!("{secs:x}-{hex}")
     }
 
     /// Checks an `Authorization` header. `any_age` accepts this server's
     /// older nonces, for a connection that has already logged in.
-    pub fn check_digest(&self, method: &str, header: Option<&str>, any_age: bool) -> Verdict {
+    pub fn check_digest(
+        &self,
+        method: &str,
+        request_uri: &str,
+        header: Option<&str>,
+        any_age: bool,
+    ) -> Verdict {
         let Some(fields) = header.and_then(digest_fields) else {
             return Verdict::Missing;
         };
         let field = |name: &str| fields.get(name).map_or("", String::as_str);
+        let realm = field("realm");
+        if !realm.is_empty() && realm != REALM {
+            return Verdict::Wrong;
+        }
+        let algorithm = field("algorithm");
+        if !algorithm.is_empty() && !algorithm.eq_ignore_ascii_case("MD5") {
+            return Verdict::Wrong;
+        }
+        let uri = field("uri");
+        if !request_uri.is_empty() && !uri_matches(uri, request_uri) {
+            return Verdict::Wrong;
+        }
         let nonce = field("nonce");
         let Some(created) = nonce
             .split_once('-')
@@ -83,19 +104,32 @@ impl Login {
             // A nonce of an earlier run: let the client retry with a new one.
             return Verdict::Stale;
         };
-        let ha1 = md5_hex(&format!("{}:{REALM}:{}", self.username, self.password));
-        let ha2 = md5_hex(&format!("{method}:{}", field("uri")));
+        let ha1 = md5_hex(&[self.username.as_str(), ":", REALM, ":", &self.password]);
+        let ha2 = md5_hex(&[method, ":", uri]);
         let expected = match field("qop") {
-            "" => md5_hex(&format!("{ha1}:{nonce}:{ha2}")),
-            "auth" => md5_hex(&format!(
-                "{ha1}:{nonce}:{}:{}:auth:{ha2}",
+            "" => md5_hex(&[
+                std::str::from_utf8(&ha1).unwrap_or_default(),
+                ":",
+                nonce,
+                ":",
+                std::str::from_utf8(&ha2).unwrap_or_default(),
+            ]),
+            "auth" => md5_hex(&[
+                std::str::from_utf8(&ha1).unwrap_or_default(),
+                ":",
+                nonce,
+                ":",
                 field("nc"),
-                field("cnonce")
-            )),
+                ":",
+                field("cnonce"),
+                ":auth:",
+                std::str::from_utf8(&ha2).unwrap_or_default(),
+            ]),
             _ => return Verdict::Wrong,
         };
+        let expected = std::str::from_utf8(&expected).unwrap_or_default();
         let user_matches = equal(field("username"), &self.username);
-        if !equal(&expected, &field("response").to_ascii_lowercase()) || !user_matches {
+        if !equal(expected, &field("response").to_ascii_lowercase()) || !user_matches {
             return Verdict::Wrong;
         }
         if !any_age && now_secs().saturating_sub(created) > NONCE_LIFETIME.as_secs() {
@@ -105,6 +139,7 @@ impl Login {
     }
 
     /// Checks a WS-Security `UsernameToken` with a password digest.
+    /// Nonce replay within [`TOKEN_WINDOW_SECS`] is not tracked.
     pub fn check_token(&self, token: &UsernameToken) -> Verdict {
         use time::format_description::well_known::Rfc3339;
         let Ok(nonce) = BASE64.decode(token.nonce.trim()) else {
@@ -183,12 +218,34 @@ fn equal(a: &str, b: &str) -> bool {
             == 0
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+fn encode_hex<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; N];
+    for (index, &byte) in bytes.iter().enumerate() {
+        out[index * 2] = HEX[usize::from(byte >> 4)];
+        out[index * 2 + 1] = HEX[usize::from(byte & 0x0F)];
+    }
+    out
 }
 
-fn md5_hex(text: &str) -> String {
-    hex(&Md5::digest(text.as_bytes()))
+fn md5_hex(parts: &[&str]) -> [u8; 32] {
+    let mut hash = Md5::new();
+    for part in parts {
+        hash.update(part.as_bytes());
+    }
+    encode_hex(&hash.finalize())
+}
+
+fn uri_matches(auth_uri: &str, request_uri: &str) -> bool {
+    auth_uri == request_uri
+        || (!auth_uri.is_empty() && path_and_query(auth_uri) == path_and_query(request_uri))
+}
+
+fn path_and_query(uri: &str) -> &str {
+    match uri.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |idx| &rest[idx..]),
+        None => uri,
+    }
 }
 
 fn now_secs() -> u64 {
@@ -221,12 +278,17 @@ mod tests {
     #[test]
     fn accepts_the_right_login_only() {
         let login = login();
-        let check = |header: &str| login.check_digest("DESCRIBE", Some(header), false);
+        let uri = "rtsp://h/live";
+        let check = |header: &str| login.check_digest("DESCRIBE", uri, Some(header), false);
         let challenge = login.challenge(false);
         let good = answer(&challenge, "admin", "pa\"ss, wörd");
         assert_eq!(check(&good), Verdict::Granted);
         assert_eq!(
-            login.check_digest("PLAY", Some(&good), false),
+            login.check_digest("PLAY", uri, Some(&good), false),
+            Verdict::Wrong
+        );
+        assert_eq!(
+            login.check_digest("DESCRIBE", "rtsp://h/other", Some(&good), false),
             Verdict::Wrong
         );
         assert_eq!(check(&answer(&challenge, "admin", "no")), Verdict::Wrong);
@@ -235,7 +297,7 @@ mod tests {
             Verdict::Wrong
         );
         assert_eq!(
-            login.check_digest("DESCRIBE", None, false),
+            login.check_digest("DESCRIBE", uri, None, false),
             Verdict::Missing
         );
         assert_eq!(check("Basic YTpi"), Verdict::Missing);
@@ -255,11 +317,11 @@ mod tests {
             format!(r#"Digest realm="camera", nonce="{nonce}", algorithm=MD5, qop="auth""#);
         let header = answer(&challenge, "admin", "pa\"ss, wörd");
         assert_eq!(
-            login.check_digest("DESCRIBE", Some(&header), false),
+            login.check_digest("DESCRIBE", "rtsp://h/live", Some(&header), false),
             Verdict::Stale
         );
         assert_eq!(
-            login.check_digest("DESCRIBE", Some(&header), true),
+            login.check_digest("DESCRIBE", "rtsp://h/live", Some(&header), true),
             Verdict::Granted
         );
     }

@@ -41,6 +41,10 @@ impl RtpStream {
         }
     }
 
+    pub const fn channel(&self) -> u8 {
+        self.channel
+    }
+
     pub const fn ssrc(&self) -> u32 {
         self.ssrc
     }
@@ -85,7 +89,11 @@ impl RtpStream {
         nals: impl Iterator<Item = &'a [u8]>,
     ) {
         let timestamp = self.timestamp(pts);
-        let mut nals = nals.filter(|nal| !nal.is_empty()).peekable();
+        let nals: Vec<&'a [u8]> = nals.filter(|nal| !nal.is_empty()).collect();
+        let total: usize = nals.iter().map(|nal| nal.len()).sum();
+        let packets = total / MAX_PAYLOAD + nals.len();
+        out.reserve(total + packets * 18);
+        let mut nals = nals.into_iter().peekable();
         while let Some(nal) = nals.next() {
             let last_nal = nals.peek().is_none();
             if nal.len() <= MAX_PAYLOAD {
@@ -117,6 +125,8 @@ impl RtpStream {
         };
         let [high, low] = (size << 3).to_be_bytes();
         let timestamp = self.timestamp(pts);
+        let packets = frame.len() / (MAX_PAYLOAD - 4) + 1;
+        out.reserve(frame.len() + packets * 20);
         let mut fragments = frame.chunks(MAX_PAYLOAD - 4).peekable();
         while let Some(fragment) = fragments.next() {
             let last = fragments.peek().is_none();

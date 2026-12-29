@@ -25,6 +25,10 @@ suspend fun phoneRotation(activity: Activity): Int {
                     if (continuation.isActive) continuation.resume((360 - quarter * 90) % 360)
                 }
             }
+            if (!listener.canDetectOrientation()) {
+                if (continuation.isActive) continuation.resume(null)
+                return@suspendCancellableCoroutine
+            }
             listener.enable()
             continuation.invokeOnCancellation { listener.disable() }
         }

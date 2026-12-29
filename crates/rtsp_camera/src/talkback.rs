@@ -14,13 +14,18 @@ const PREBUFFER: usize = 480;
 const CAPACITY: usize = 2_400;
 
 /// Decodes a G.711 payload. `None` for other payload types.
+#[cfg(test)]
 pub fn decode_g711(payload_type: u8, payload: &[u8]) -> Option<Vec<i16>> {
-    let decode = match payload_type {
-        0 => ulaw_to_linear,
-        8 => alaw_to_linear,
-        _ => return None,
-    };
+    let decode = g711_decoder(payload_type)?;
     Some(payload.iter().map(|&byte| decode(byte)).collect())
+}
+
+fn g711_decoder(payload_type: u8) -> Option<fn(u8) -> i16> {
+    match payload_type {
+        0 => Some(ulaw_to_linear),
+        8 => Some(alaw_to_linear),
+        _ => None,
+    }
 }
 
 fn ulaw_to_linear(byte: u8) -> i16 {
@@ -62,11 +67,26 @@ impl TalkbackBuffer {
         *self.0.lock() = Buffered::default();
     }
 
+    #[cfg(test)]
     pub fn push(&self, samples: &[i16]) {
         let mut buffer = self.0.lock();
-        buffer.samples.extend(samples);
-        let excess = buffer.samples.len().saturating_sub(CAPACITY);
+        let tail = &samples[samples.len().saturating_sub(CAPACITY)..];
+        let excess = (buffer.samples.len() + tail.len()).saturating_sub(CAPACITY);
         buffer.samples.drain(..excess);
+        buffer.samples.extend(tail);
+    }
+
+    /// Decodes a G.711 packet straight into the buffer without allocating.
+    pub fn push_g711(&self, payload_type: u8, payload: &[u8]) -> bool {
+        let Some(decode) = g711_decoder(payload_type) else {
+            return false;
+        };
+        let tail = &payload[payload.len().saturating_sub(CAPACITY)..];
+        let mut buffer = self.0.lock();
+        let excess = (buffer.samples.len() + tail.len()).saturating_sub(CAPACITY);
+        buffer.samples.drain(..excess);
+        buffer.samples.extend(tail.iter().map(|&byte| decode(byte)));
+        true
     }
 
     /// Takes `count` samples, padded with silence when there are not enough.
@@ -124,5 +144,15 @@ mod tests {
         buffer.push(&[1; 2_400]);
         buffer.push(&[2; 2_400]);
         assert_eq!(buffer.read(1), [2]);
+        buffer.push(&[3; 3_000]);
+        assert_eq!(buffer.read(1), [3]);
+    }
+
+    #[test]
+    fn push_g711_decodes_in_place_and_rejects_unknown_payload_types() {
+        let buffer = TalkbackBuffer::default();
+        assert!(!buffer.push_g711(97, &[0x80; 10]));
+        assert!(buffer.push_g711(0, &[0x80; PREBUFFER]));
+        assert_eq!(buffer.read(4), [32124; 4]);
     }
 }

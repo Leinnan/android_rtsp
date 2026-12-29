@@ -32,40 +32,81 @@ impl Call {
     /// Reads a request; `None` when it is not XML with a SOAP body.
     pub fn parse(xml: &str) -> Option<Self> {
         let mut reader = quick_xml::Reader::from_str(xml);
-        let mut path: Vec<String> = Vec::new();
+        let mut depth: usize = 0;
+        let mut in_envelope = false;
+        let mut body_depth: Option<usize> = None;
+        let mut token_depth: Option<usize> = None;
+        let mut current = SoapField::None;
         let mut call = Self::default();
         loop {
             let event = reader.read_event().ok()?;
             match &event {
                 Event::Start(element) | Event::Empty(element) => {
-                    let name = String::from_utf8_lossy(element.local_name().as_ref()).into_owned();
-                    if call.operation.is_empty() && path.last().is_some_and(|last| last == "Body") {
-                        call.operation.clone_from(&name);
+                    let is_start = matches!(event, Event::Start(_));
+                    let name = element.local_name();
+                    let local = name.as_ref();
+                    if depth == 0 && local == "Envelope" && is_start {
+                        in_envelope = true;
+                    } else if in_envelope && depth == 1 && local == "Body" && is_start {
+                        body_depth = Some(depth);
+                    } else if call.operation.is_empty()
+                        && body_depth.is_some_and(|d| depth == d + 1)
+                    {
+                        call.operation = local.to_owned();
                     }
-                    if name == "UsernameToken" {
+                    if in_envelope && local == "UsernameToken" && token_depth.is_none() {
                         call.token = Some(UsernameToken::default());
+                        if is_start {
+                            token_depth = Some(depth);
+                        }
                     }
-                    if matches!(event, Event::Start(_)) {
-                        path.push(name);
+                    current = if token_depth.is_some() {
+                        match local {
+                            "Username" => SoapField::Username,
+                            "Password" => SoapField::Password,
+                            "Nonce" => SoapField::Nonce,
+                            "Created" => SoapField::Created,
+                            _ => SoapField::None,
+                        }
+                    } else if body_depth.is_some() {
+                        match local {
+                            "ProfileToken" => SoapField::ProfileToken,
+                            "PresetToken" => SoapField::PresetToken,
+                            _ => SoapField::None,
+                        }
+                    } else {
+                        SoapField::None
+                    };
+                    if is_start {
+                        depth += 1;
+                    } else {
+                        current = SoapField::None;
                     }
                 }
                 Event::End(_) => {
-                    path.pop();
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        in_envelope = false;
+                    }
+                    if body_depth == Some(depth) {
+                        body_depth = None;
+                    }
+                    if token_depth == Some(depth) {
+                        token_depth = None;
+                    }
+                    current = SoapField::None;
                 }
                 Event::Text(text) => {
-                    let text = text.decode().ok()?;
-                    call.text(path.last().map_or("", String::as_str), &text);
+                    call.text(current, text.as_ref());
                 }
                 // `&amp;` and the like arrive on their own.
                 Event::GeneralRef(entity) => {
                     let text = match entity.resolve_char_ref().ok()? {
                         Some(character) => character.to_string(),
-                        None => {
-                            let name = entity.decode().ok()?;
-                            quick_xml::escape::resolve_predefined_entity(&name)?.to_string()
-                        }
+                        None => quick_xml::escape::resolve_predefined_entity(entity.as_ref())?
+                            .to_string(),
                     };
-                    call.text(path.last().map_or("", String::as_str), &text);
+                    call.text(current, &text);
                 }
                 Event::Eof => break,
                 _ => {}
@@ -74,23 +115,44 @@ impl Call {
         (!call.operation.is_empty()).then_some(call)
     }
 
-    fn text(&mut self, element: &str, text: &str) {
-        if element == "ProfileToken" {
-            self.profile.get_or_insert_default().push_str(text);
-        }
-        if element == "PresetToken" {
-            self.preset.push_str(text);
-        }
-        if let Some(token) = &mut self.token {
-            match element {
-                "Username" => token.username.push_str(text),
-                "Password" => token.digest.push_str(text),
-                "Nonce" => token.nonce.push_str(text),
-                "Created" => token.created.push_str(text),
-                _ => {}
+    fn text(&mut self, field: SoapField, text: &str) {
+        match field {
+            SoapField::ProfileToken => self.profile.get_or_insert_default().push_str(text),
+            SoapField::PresetToken => self.preset.push_str(text),
+            SoapField::Username => {
+                if let Some(token) = &mut self.token {
+                    token.username.push_str(text);
+                }
             }
+            SoapField::Password => {
+                if let Some(token) = &mut self.token {
+                    token.digest.push_str(text);
+                }
+            }
+            SoapField::Nonce => {
+                if let Some(token) = &mut self.token {
+                    token.nonce.push_str(text);
+                }
+            }
+            SoapField::Created => {
+                if let Some(token) = &mut self.token {
+                    token.created.push_str(text);
+                }
+            }
+            SoapField::None => {}
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum SoapField {
+    None,
+    ProfileToken,
+    PresetToken,
+    Username,
+    Password,
+    Nonce,
+    Created,
 }
 
 /// Answers a call from a client that reached the camera at `local`.
@@ -281,7 +343,8 @@ fn fault(code: &str, subcode: &str, detail: &str, reason: &str) -> (bool, String
     (
         false,
         format!(
-            r#"{ENVELOPE}<s:Fault><s:Code><s:Value>s:{code}</s:Value><s:Subcode><s:Value>ter:{subcode}</s:Value><s:Subcode><s:Value>ter:{detail}</s:Value></s:Subcode></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">{reason}</s:Text></s:Reason></s:Fault>{ENVELOPE_END}"#
+            r#"{ENVELOPE}<s:Fault><s:Code><s:Value>s:{code}</s:Value><s:Subcode><s:Value>ter:{subcode}</s:Value><s:Subcode><s:Value>ter:{detail}</s:Value></s:Subcode></s:Subcode></s:Code><s:Reason><s:Text xml:lang="en">{}</s:Text></s:Reason></s:Fault>{ENVELOPE_END}"#,
+            escape(reason)
         ),
     )
 }
@@ -299,7 +362,8 @@ fn resolution(video: VideoFormat) -> String {
 
 fn media_uri(uri: &str) -> String {
     format!(
-        "<trt:MediaUri><tt:Uri>{uri}</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT0S</tt:Timeout></trt:MediaUri>"
+        "<trt:MediaUri><tt:Uri>{}</tt:Uri><tt:InvalidAfterConnect>false</tt:InvalidAfterConnect><tt:InvalidAfterReboot>false</tt:InvalidAfterReboot><tt:Timeout>PT0S</tt:Timeout></trt:MediaUri>",
+        escape(uri)
     )
 }
 
@@ -388,5 +452,21 @@ mod tests {
         assert!(Call::parse("hello").is_none());
         assert!(Call::parse("<a><b></a>").is_none());
         assert!(Call::parse("<Envelope><Body/></Envelope>").is_none());
+    }
+
+    #[test]
+    fn ignores_token_fields_outside_username_token_and_nested_body() {
+        let call = Call::parse(
+            r#"<e:Envelope><e:Header><w:Security><w:Body><w:FakeOp/></w:Body><w:UsernameToken>
+            <w:Username>admin</w:Username><w:Password>dig</w:Password>
+            <w:Nonce>bm9uY2U=</w:Nonce><u:Created>2026-01-01T00:00:00Z</u:Created>
+            </w:UsernameToken></w:Security></e:Header>
+            <e:Body><trt:GetProfiles><Username>evil</Username><Password>bad</Password></trt:GetProfiles></e:Body></e:Envelope>"#,
+        )
+        .unwrap();
+        assert_eq!(call.operation, "GetProfiles");
+        let token = call.token.unwrap();
+        assert_eq!(token.username, "admin");
+        assert_eq!(token.digest, "dig");
     }
 }

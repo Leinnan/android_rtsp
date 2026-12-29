@@ -1,11 +1,6 @@
 //! What the Android app calls in Rust: a thin wrapper around
 //! [`rtsp_camera`]. Behaviour belongs there, not here.
 
-#![expect(
-    clippy::empty_enums,
-    reason = "boltffi::scaffolding! defines an empty marker enum"
-)]
-
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -121,7 +116,7 @@ impl camera::CameraHost for Host {
     }
 }
 
-// ONVIF clients, open_wihaister among them, look for cameras on these.
+// ONVIF clients, [wihaister](https://wihaister.com/) among them, look for cameras on these.
 // Port 80 is the usual one, but apps may not open it.
 const HTTP_PORTS: [u16; 3] = [8080, 8000, 2020];
 
@@ -227,7 +222,7 @@ impl CameraBridge {
         height: u32,
         fps: u32,
         bitrate: u32,
-        codec_config: Vec<u8>,
+        codec_config: &[u8],
     ) -> bool {
         let format = camera::VideoFormat {
             width,
@@ -236,7 +231,7 @@ impl CameraBridge {
             bitrate,
         };
         self.server()
-            .is_some_and(|server| server.set_video_format(format, &codec_config))
+            .is_some_and(|server| server.set_video_format(format, codec_config))
     }
 
     /// Disconnects viewers while the video encoder restarts.
@@ -265,9 +260,9 @@ impl CameraBridge {
     }
 
     /// Sends one encoded picture.
-    pub fn push_video(&self, pts_us: u64, keyframe: bool, access_unit: Vec<u8>) {
+    pub fn push_video(&self, pts_us: u64, keyframe: bool, access_unit: &[u8]) {
         if let Some(server) = self.server() {
-            server.push_video(Duration::from_micros(pts_us), keyframe, &access_unit);
+            server.push_video(Duration::from_micros(pts_us), keyframe, access_unit);
         }
     }
 

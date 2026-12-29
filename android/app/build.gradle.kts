@@ -16,8 +16,12 @@ android {
     }
     buildTypes {
         release {
-            // The JNI code looks up the generated Kotlin classes by name.
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
     compileOptions {
@@ -65,4 +69,5 @@ dependencies {
     implementation(libs.camerax.lifecycle)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.zxing.core)
+    testImplementation(libs.junit)
 }

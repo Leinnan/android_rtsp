@@ -8,10 +8,11 @@ edition.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-boltffi = "0.32"
+boltffi = "0.33"
 log = "0.4"
 rtsp_camera = { path = "../rtsp_camera" }
 thiserror = "2"
+# Forwards rtsp_camera's tracing events to android_logger via the log facade.
 tracing = { version = "0.1", features = ["log"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

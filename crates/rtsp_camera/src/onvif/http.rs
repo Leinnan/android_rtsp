@@ -70,9 +70,14 @@ async fn answer(context: &Context, request: Request<Incoming>, local: SocketAddr
         .headers()
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
-    let login = context
-        .login
-        .check_digest(request.method().as_str(), authorization, false);
+    let request_uri = request.uri().path_and_query().map_or_else(
+        || request.uri().path(),
+        hyper::http::uri::PathAndQuery::as_str,
+    );
+    let login =
+        context
+            .login
+            .check_digest(request.method().as_str(), request_uri, authorization, false);
     match (request.method(), request.uri().path()) {
         (&Method::GET, SNAPSHOT_PATH) => {
             if login != Verdict::Granted {

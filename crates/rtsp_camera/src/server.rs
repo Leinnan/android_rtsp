@@ -121,8 +121,8 @@ impl TalkSlot {
         }
     }
 
-    pub fn push(&self, samples: &[i16]) {
-        self.context.talkback.push(samples);
+    pub fn push_g711(&self, payload_type: u8, payload: &[u8]) {
+        self.context.talkback.push_g711(payload_type, payload);
     }
 }
 
@@ -136,6 +136,9 @@ impl Drop for TalkSlot {
 }
 
 /// A running camera. Stops when dropped.
+///
+/// Dropping this shuts down its internal Tokio runtime with a short timeout,
+/// so do not drop it directly on a Tokio runtime worker thread.
 pub struct CameraServer {
     context: Arc<Context>,
     http_port: u16,
@@ -172,6 +175,7 @@ where
         match listener.accept().await {
             Ok((stream, _)) => {
                 let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+                    tracing::debug!("connection limit reached");
                     continue;
                 };
                 let Ok(local) = stream.local_addr() else {

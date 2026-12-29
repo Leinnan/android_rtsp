@@ -3,11 +3,15 @@ package com.crayen.rtspcamera
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
 import android.os.Build
 import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.camera2.interop.cameraCharacteristics
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState as DeviceState
@@ -66,6 +70,10 @@ class CameraSession(
     private var cameras: ProcessCameraProvider? = null
     private var camera: Camera? = null
 
+    private val hasBothLenses = hasFeature(PackageManager.FEATURE_CAMERA) &&
+        hasFeature(PackageManager.FEATURE_CAMERA_FRONT)
+    private val hasFlash = hasFeature(PackageManager.FEATURE_CAMERA_FLASH)
+
     private val delegate = object : CameraDelegate {
         override fun onKeyframeNeeded() {
             encoder?.requestKeyframe()
@@ -80,7 +88,10 @@ class CameraSession(
             CameraState.current.update { it.copy(talking = talking) }
         }
 
-        override fun onControl(control: CameraControl) = SettingsStore.get(context).apply(control)
+        override fun onControl(control: CameraControl): Boolean {
+            if (control == CameraControl.FLASH_ON && !hasFlash) return false
+            return SettingsStore.get(context).apply(control)
+        }
 
         override fun onViewersChanged(viewers: UInt) {
             CameraState.current.update { it.copy(viewers = viewers.toInt()) }
@@ -110,6 +121,7 @@ class CameraSession(
                 onvifPort = bridge?.httpPort()?.toInt() ?: 0,
                 width = video.width,
                 height = video.height,
+                hasBothLenses = hasBothLenses,
             )
         }
     }
@@ -134,9 +146,8 @@ class CameraSession(
                     discovery = settings.discovery,
                     talkback = settings.talkback,
                     audio = withSound,
-                    bothLenses = hasFeature(PackageManager.FEATURE_CAMERA) &&
-                        hasFeature(PackageManager.FEATURE_CAMERA_FRONT),
-                    flash = hasFeature(PackageManager.FEATURE_CAMERA_FLASH),
+                    bothLenses = hasBothLenses,
+                    flash = hasFlash,
                 ),
                 delegate,
             )
@@ -159,6 +170,7 @@ class CameraSession(
                         video.bitrate.toUInt(),
                         config,
                     )
+                    pipeline?.markEncoderConfigured()
                 },
                 onFrame = { ptsUs, keyframe, data ->
                     bridge?.pushVideo(ptsUs.toULong(), keyframe, data)
@@ -179,6 +191,12 @@ class CameraSession(
     }
 
     private fun startMicrophone() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            bridge?.disableAudio()
+            return
+        }
         microphone = try {
             Microphone(
                 onFormat = { config ->
@@ -201,12 +219,19 @@ class CameraSession(
     }
 
     /** Points the stream at [lens], or at the only camera there is. */
+    @OptIn(ExperimentalCamera2Interop::class)
     fun useLens(lens: Lens) {
         val cameras = cameras ?: return
         val pipeline = pipeline ?: return
         val choices = listOf(lens, if (lens == Lens.BACK) Lens.FRONT else Lens.BACK)
         val selected = choices.firstOrNull { cameras.hasCamera(it.selector) }
             ?: throw StartException(Problem.NoCamera)
+        val realtimeTimestamps = runCatching {
+            val info = selected.selector.filter(cameras.availableCameraInfos).firstOrNull()
+            val source = info?.cameraCharacteristics
+                ?.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)
+            source?.let { it == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME }
+        }.getOrNull()
 
         val resolution = settings.resolution
         val preview = Preview.Builder()
@@ -218,7 +243,7 @@ class CameraSession(
                     .setResolutionStrategy(
                         ResolutionStrategy(
                             Size(resolution.long, resolution.short),
-                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER,
                         ),
                     )
                     .build(),
@@ -226,7 +251,7 @@ class CameraSession(
             .build()
         val direct = Runnable::run
         preview.setSurfaceProvider(direct) { request ->
-            pipeline.connect(request.resolution, selected == Lens.FRONT) { surface ->
+            pipeline.connect(request.resolution, selected == Lens.FRONT, realtimeTimestamps) { surface ->
                 request.provideSurface(surface, direct) { pipeline.disconnect(surface) }
             }
         }
@@ -255,6 +280,15 @@ class CameraSession(
         if (camera.cameraInfo.hasFlashUnit()) camera.cameraControl.enableTorch(on)
     }
 
+    fun setStandby(standby: Boolean) {
+        encoder?.active = !standby
+        pipeline?.setStandby(standby)
+        microphone?.setActive(!standby)
+        if (!standby) {
+            encoder?.requestKeyframe()
+        }
+    }
+
     suspend fun stop() {
         camera?.cameraInfo?.cameraState?.removeObservers(owner)
         cameras?.unbindAll()
@@ -270,7 +304,16 @@ class CameraSession(
             bridge = null
         }
         CameraState.current.update {
-            CameraState(phase = it.phase, problem = it.problem)
+            if (it.phase == Phase.STARTING && it.problem == null) {
+                CameraState(
+                    phase = Phase.STARTING,
+                    width = it.width,
+                    height = it.height,
+                    hasBothLenses = hasBothLenses,
+                )
+            } else {
+                CameraState(phase = it.phase, problem = it.problem)
+            }
         }
     }
 

@@ -1,5 +1,5 @@
 //! The whole server over real sockets, with the RTSP client library
-//! `open_wihaister` uses.
+//! `wihaister` uses.
 
 #![allow(clippy::unwrap_used)]
 
@@ -390,6 +390,44 @@ async fn no_video_yet_is_a_temporary_failure() {
     let camera = idle_camera(config());
     let mut client = Client::connect(&camera).await;
     assert_status(&client.request("DESCRIBE", "", "").await, 503);
+}
+
+#[tokio::test]
+async fn rejects_overlapping_interleaved_channels() {
+    let camera = camera();
+    let mut client = Client::connect(&camera).await;
+    let setup = "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n";
+    assert_status(&client.request("SETUP", "/video", setup).await, 200);
+    let clash = "Transport: RTP/AVP/TCP;unicast;interleaved=1-2\r\n";
+    assert_status(&client.request("SETUP", "/audio", clash).await, 461);
+}
+
+#[tokio::test]
+async fn rejects_digest_header_replayed_to_another_uri() {
+    let camera = camera();
+    let (_, _, head) = http(&camera, "POST", "/onvif/device_service", "", "").await;
+    let challenge = head
+        .lines()
+        .find_map(|line| line.strip_prefix("www-authenticate: "))
+        .unwrap();
+    let mut prompt = digest_auth::parse(challenge).unwrap();
+    let context = digest_auth::AuthContext::new_with_method(
+        USER,
+        PASSWORD,
+        "/onvif/device_service",
+        Option::<&[u8]>::None,
+        digest_auth::HttpMethod::POST,
+    );
+    let login = format!("Authorization: {}\r\n", prompt.respond(&context).unwrap());
+    let (status, _, _) = http(
+        &camera,
+        "POST",
+        "/onvif/ptz_service",
+        &login,
+        &soap("<a:GetPresets/>"),
+    )
+    .await;
+    assert_eq!(status, 401);
 }
 
 #[tokio::test]

@@ -18,7 +18,6 @@ use crate::hub::{Frame, Media, Subscription};
 use crate::rtp::{self, AUDIO_PAYLOAD_TYPE, RtpStream, VIDEO_CLOCK_HZ, VIDEO_PAYLOAD_TYPE};
 use crate::sdp::{self, AUDIO_TRACK, TALKBACK_TRACK, VIDEO_TRACK};
 use crate::server::{Context, TalkSlot};
-use crate::talkback::decode_g711;
 
 /// Path of the camera's stream.
 pub const STREAM_PATH: &str = "live";
@@ -49,6 +48,7 @@ where
         write: Box::pin(write),
         session: None,
         logged_in: false,
+        out: Vec::new(),
     };
     if let Err(reason) = connection.run(&mut messages).await {
         tracing::debug!(reason, "RTSP connection ended");
@@ -98,6 +98,7 @@ struct Connection<W> {
     write: std::pin::Pin<Box<W>>,
     session: Option<Session>,
     logged_in: bool,
+    out: Vec<u8>,
 }
 
 type Reply = Response<Vec<u8>>;
@@ -148,10 +149,12 @@ impl<W: AsyncWrite> Connection<W> {
         let Some(session) = &mut self.session else {
             return Ok(());
         };
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.out);
+        out.clear();
         match &frame.media {
             Media::Video {
                 keyframe,
+                data,
                 nals,
                 sets,
             } => {
@@ -161,7 +164,7 @@ impl<W: AsyncWrite> Connection<W> {
                     stream.write_h264(
                         &mut out,
                         frame.pts,
-                        sets.chain(nals.iter().map(Vec::as_slice)),
+                        sets.chain(nals.iter().map(|range| &data[range.clone()])),
                     );
                 }
             }
@@ -177,7 +180,12 @@ impl<W: AsyncWrite> Connection<W> {
                 stream.write_sender_report(&mut out, frame.pts, frame.wall);
             }
         }
-        self.write(&out).await
+        let result = self.write(&out).await;
+        if out.capacity() > 256 * 1024 {
+            out.shrink_to(64 * 1024);
+        }
+        self.out = out;
+        result
     }
 
     fn receive(&self, channel: u8, packet: &[u8]) {
@@ -187,9 +195,8 @@ impl<W: AsyncWrite> Connection<W> {
         if let Some((talk_channel, slot)) = &session.talk
             && *talk_channel == channel
             && let Some((payload_type, payload)) = rtp::parse_packet(packet)
-            && let Some(samples) = decode_g711(payload_type, payload)
         {
-            slot.push(&samples);
+            slot.push_g711(payload_type, payload);
         }
     }
 
@@ -218,10 +225,11 @@ impl<W: AsyncWrite> Connection<W> {
         }
         let authorization = header(request, &headers::AUTHORIZATION);
         let name: &str = method.into();
+        let request_uri = request.request_uri().map_or("", rtsp_types::Url::as_str);
         match self
             .context
             .login
-            .check_digest(name, authorization, self.logged_in)
+            .check_digest(name, request_uri, authorization, self.logged_in)
         {
             Verdict::Granted => self.logged_in = true,
             verdict => {
@@ -317,6 +325,27 @@ impl<W: AsyncWrite> Connection<W> {
             playing: false,
             next_report: Instant::now(),
         });
+        let collides = |existing: Option<u8>| {
+            existing.is_some_and(|other| other <= channel + 1 && channel <= other + 1)
+        };
+        let conflict = match track.as_str() {
+            VIDEO_TRACK => {
+                collides(session.audio.as_ref().map(RtpStream::channel))
+                    || collides(session.talk.as_ref().map(|(ch, _)| *ch))
+            }
+            AUDIO_TRACK => {
+                collides(session.video.as_ref().map(RtpStream::channel))
+                    || collides(session.talk.as_ref().map(|(ch, _)| *ch))
+            }
+            TALKBACK_TRACK => {
+                collides(session.video.as_ref().map(RtpStream::channel))
+                    || collides(session.audio.as_ref().map(RtpStream::channel))
+            }
+            _ => false,
+        };
+        if conflict {
+            return error(StatusCode::UnsupportedTransport);
+        }
         let ssrc = match track.as_str() {
             VIDEO_TRACK if formats.video.is_some() => session
                 .video
@@ -357,6 +386,9 @@ impl<W: AsyncWrite> Connection<W> {
         let Some(session) = &mut self.session else {
             return error(StatusCode::MethodNotValidInThisState);
         };
+        if session.video.is_some() && hub.formats().video.is_none() {
+            return error(StatusCode::ServiceUnavailable);
+        }
         let watches = session.video.is_some() || session.audio.is_some();
         if watches && session.viewer.is_none() {
             let Some(viewer) = hub.subscribe(session.audio.is_some()) else {

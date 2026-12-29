@@ -3,12 +3,12 @@
 # RTSP Camera for Android
 
 Turns an Android phone into an ordinary network camera. Anything that plays
-RTSP can watch it: open_wihaister, VLC, ffmpeg, network video recorders.
+RTSP can watch it: [wihaister](https://wihaister.com/), VLC, ffmpeg, network video recorders.
 
 <br clear="left" />
 
 - H.264 video, with AAC sound from the microphone
-- Found by ONVIF apps ("Find cameras" in open_wihaister)
+- Found by ONVIF apps ("Find cameras" in [wihaister](https://wihaister.com/))
 - Snapshots
 - Talkback: viewers can speak through the phone's loudspeaker
 - Viewers can switch between the rear and front camera, and use the flash
@@ -20,7 +20,7 @@ Needs Android 8 or newer.
 ## Use
 
 1. Put the phone where it should look, on a charger, and press **Start camera**.
-2. In open_wihaister, use "Find cameras" and enter the username and password
+2. In [wihaister](https://wihaister.com/), use "Find cameras" and enter the username and password
    the app shows. In other programs, open the address from the app:
 
    ```
@@ -31,10 +31,13 @@ The picture is turned to match how the phone is held when the camera starts.
 If it was lying flat or is moved later, choose the orientation in the settings,
 or stop and start the camera.
 
+Settings also include **Power saving when idle** (pauses encoding while no
+viewers are connected; on by default) and **Keep screen on** (off by default).
+
 ### Cameras and flash from a viewer
 
 The app offers these as ONVIF presets: **Rear camera**, **Front camera**,
-**Flash on** and **Flash off**. In open_wihaister they are in the camera
+**Flash on** and **Flash off**. In [wihaister](https://wihaister.com/) they are in the camera
 controls, under presets. Other ONVIF programs list them as PTZ presets. The
 same buttons are in the app, and both stay in step.
 

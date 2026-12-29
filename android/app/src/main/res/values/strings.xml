@@ -12,8 +12,12 @@
     <string name="username">Username</string>
     <string name="password">Password</string>
     <string name="copy_item">Copy %1$s</string>
+    <string name="copied_to_clipboard">Copied to clipboard</string>
     <string name="show_password">Show or hide the password</string>
+    <string name="password_shown">Shown</string>
+    <string name="password_hidden">Hidden</string>
     <string name="show_qr">Show as QR code</string>
+    <string name="qr_code_description">QR code with the stream address and login</string>
     <string name="qr_note">This code contains the password.</string>
     <string name="close">Close</string>
     <string name="torch">Torch</string>
@@ -56,9 +60,16 @@
     <string name="talkback_detail">Let viewers talk through the phone\'s speaker</string>
     <string name="discovery">Discovery</string>
     <string name="discovery_detail">Let ONVIF viewers find the camera</string>
+    <string name="keep_screen_on">Keep screen on</string>
+    <string name="keep_screen_on_detail">Prevent the screen from locking while the camera runs</string>
+    <string name="standby_when_idle">Power saving when idle</string>
+    <string name="standby_when_idle_detail">Pause encoding when no viewers are connected</string>
+    <string name="battery_tip">Battery optimization is enabled. Set this app to Unrestricted so streaming stays reliable with the screen off.</string>
+    <string name="battery_settings">Battery settings</string>
     <string name="port">RTSP port</string>
     <string name="port_invalid">Use 1024–65535, except 2020, 8000 and 8080</string>
     <string name="required">Required</string>
+    <string name="username_invalid_colon">Username cannot contain a colon (:)</string>
 
     <string name="channel_camera">Camera running</string>
     <string name="notification_title">Camera is on</string>

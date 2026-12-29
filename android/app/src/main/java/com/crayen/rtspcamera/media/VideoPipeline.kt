@@ -9,11 +9,14 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import androidx.core.graphics.createBitmap
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Takes the camera's pictures, turns them upright and draws them to the
@@ -45,10 +48,18 @@ class VideoPipeline(
     private var preview: EGLSurface? = null
     private var previewSize = Size(0, 0)
     private val snapshots = mutableListOf<Long>()
-    private var released = false
+    private var snapshotPixels: ByteBuffer? = null
+    private val snapshotBusy = AtomicBoolean(false)
+    // Owned exclusively by snapshotEncoder.
+    private var snapshotBitmap: Bitmap? = null
+    private var snapshotOut: ByteArrayOutputStream? = null
+    private var realtimeTimestamps: Boolean? = null
+    @Volatile private var released = false
     private var failed = false
     private var nextFrameNs = 0L
     private var lastFrameNs = 0L
+    @Volatile private var standby = false
+    @Volatile private var encoderConfigured = false
 
     init {
         try {
@@ -61,6 +72,7 @@ class VideoPipeline(
                 picture = CameraTexture()
             }
         } catch (error: Exception) {
+            snapshotEncoder.shutdownNow()
             thread.quitSafely()
             throw error
         }
@@ -83,14 +95,25 @@ class VideoPipeline(
      * surface to fill on the pipeline's thread; call [disconnect] with it when
      * the camera is done.
      */
-    fun connect(size: Size, frontCamera: Boolean, ready: (Surface) -> Unit) {
+    fun connect(
+        size: Size,
+        frontCamera: Boolean,
+        realtimeTimestamps: Boolean?,
+        ready: (Surface) -> Unit,
+    ) {
         handler.post {
             if (released) return@post
             // Frames of the previous camera no longer count.
             source?.texture?.setOnFrameAvailableListener(null)
-            source?.let { runCatching { it.texture.detachFromGLContext() } }
+            source?.let {
+                try {
+                    it.texture.detachFromGLContext()
+                } catch (_: RuntimeException) {
+                }
+            }
             egl.makeCurrent(encoderSurface)
-            picture = CameraTexture()
+            this.realtimeTimestamps = realtimeTimestamps
+            val textureId = picture.rebindExternalTexture()
             // Phones mount the sensor sideways, so upright pictures swap sides.
             val uprightAspect = minOf(size.width, size.height).toFloat() /
                 maxOf(size.width, size.height)
@@ -100,7 +123,7 @@ class VideoPipeline(
                 uprightAspect,
                 settings.width.toFloat() / settings.height,
             )
-            val texture = SurfaceTexture(picture.texture)
+            val texture = SurfaceTexture(textureId)
             texture.setDefaultBufferSize(size.width, size.height)
             texture.setOnFrameAvailableListener({ drawFrame(it) }, handler)
             val next = Source(texture, Surface(texture))
@@ -126,14 +149,24 @@ class VideoPipeline(
         handler.post {
             if (released) return@post
             dropPreview()
-            preview = egl.createSurface(surface)
-            previewSize = Size(width, height)
+            val next = egl.createSurface(surface)
+            if (next != null && egl.makeCurrent(next)) {
+                egl.dontWaitForScreen()
+                egl.makeCurrent(encoderSurface)
+                preview = next
+                previewSize = Size(width, height)
+            } else if (next != null) {
+                egl.destroySurface(next)
+            }
         }
     }
 
     /** Waits until the preview surface is no longer used. */
     fun detachPreview() {
-        runCatching { onThread { dropPreview() } }
+        try {
+            onThread { dropPreview() }
+        } catch (_: Exception) {
+        }
     }
 
     private fun dropPreview() {
@@ -149,23 +182,45 @@ class VideoPipeline(
         handler.post { snapshots += id }
     }
 
+    fun markEncoderConfigured() {
+        encoderConfigured = true
+    }
+
+    fun setStandby(idle: Boolean) {
+        if (standby == idle) return
+        standby = idle
+        if (!idle) {
+            handler.post { nextFrameNs = 0L }
+        }
+    }
+
     private fun drawFrame(texture: SurfaceTexture) {
         if (released || failed || texture !== source?.texture) return
         try {
             egl.makeCurrent(encoderSurface)
             picture.update(texture)
-            val time = monotonicTime(texture.timestamp)
-            if (time <= lastFrameNs || !isDue(time)) return
-            lastFrameNs = time
+            val encodeFrame = !standby || !encoderConfigured
+            val wantSnapshot = snapshots.isNotEmpty() && !snapshotBusy.get()
+            if (!encodeFrame && !wantSnapshot && preview == null) return
 
-            picture.draw(settings.width, settings.height)
-            egl.setPresentationTime(encoderSurface, time)
-            check(egl.swap(encoderSurface)) { "the encoder takes no pictures" }
-            if (snapshots.isNotEmpty()) saveSnapshots()
+            if (encodeFrame) {
+                val time = monotonicTime(texture.timestamp, realtimeTimestamps)
+                if (time > lastFrameNs && isDue(time)) {
+                    lastFrameNs = time
+                    picture.draw(settings.width, settings.height)
+                    egl.setPresentationTime(encoderSurface, time)
+                    check(egl.swap(encoderSurface)) { "the encoder takes no pictures" }
+                } else if (!wantSnapshot && preview == null) {
+                    return
+                }
+            }
+            if (wantSnapshot) saveSnapshots()
             drawPreview()
         } catch (error: Exception) {
-            failed = true
-            onFailure(error)
+            if (!released && !failed) {
+                failed = true
+                onFailure(error)
+            }
         }
     }
 
@@ -180,7 +235,6 @@ class VideoPipeline(
     private fun drawPreview() {
         val surface = preview ?: return
         val drawn = egl.makeCurrent(surface) && run {
-            egl.dontWaitForScreen()
             picture.draw(previewSize.width, previewSize.height)
             egl.swap(surface)
         }
@@ -189,33 +243,50 @@ class VideoPipeline(
     }
 
     private fun saveSnapshots() {
+        if (!snapshotBusy.compareAndSet(false, true)) return
         val ids = snapshots.toList()
         snapshots.clear()
-        val pixels = picture.readPixels(settings.width, settings.height)
+        val pixels = snapshotPixels ?: ByteBuffer
+            .allocateDirect(settings.width * settings.height * 4)
+            .order(ByteOrder.nativeOrder())
+            .also { snapshotPixels = it }
+        try {
+            picture.readPixels(settings.width, settings.height, pixels)
+        } catch (error: Exception) {
+            snapshotBusy.set(false)
+            Log.w(TAG, "Snapshot readback failed", error)
+            if (!released) ids.forEach { onSnapshot(it, ByteArray(0)) }
+            return
+        }
         snapshotEncoder.execute {
-            val jpeg = runCatching { encodeJpeg(pixels) }.getOrElse { error ->
-                Log.w(TAG, "Snapshot failed", error)
-                ByteArray(0)
+            try {
+                val jpeg = runCatching { encodeJpeg(pixels) }.getOrElse { error ->
+                    Log.w(TAG, "Snapshot failed", error)
+                    ByteArray(0)
+                }
+                if (!released) ids.forEach { onSnapshot(it, jpeg) }
+            } finally {
+                snapshotBusy.set(false)
             }
-            ids.forEach { onSnapshot(it, jpeg) }
         }
     }
 
     private fun encodeJpeg(pixels: ByteBuffer): ByteArray {
-        val bitmap =
-            Bitmap.createBitmap(settings.width, settings.height, Bitmap.Config.ARGB_8888)
+        val bitmap = snapshotBitmap
+            ?: createBitmap(settings.width, settings.height).also { snapshotBitmap = it }
+        val out = snapshotOut ?: ByteArrayOutputStream().also { snapshotOut = it }
+        out.reset()
+        pixels.rewind()
         bitmap.copyPixelsFromBuffer(pixels)
-        val out = ByteArrayOutputStream()
         bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-        bitmap.recycle()
         return out.toByteArray()
     }
 
     fun release() {
-        runCatching {
+        released = true
+        try {
             onThread {
                 dropPreview()
-                released = true
                 source = null
                 connected.forEach {
                     it.texture.setOnFrameAvailableListener(null)
@@ -223,11 +294,19 @@ class VideoPipeline(
                     it.surface.release()
                 }
                 connected.clear()
+                picture.release()
+                snapshotPixels = null
                 egl.destroySurface(encoderSurface)
                 egl.release()
             }
+        } catch (_: Exception) {
         }
         thread.quitSafely()
+        snapshotEncoder.execute {
+            snapshotBitmap?.recycle()
+            snapshotBitmap = null
+            snapshotOut = null
+        }
         snapshotEncoder.shutdown()
         snapshotEncoder.awaitTermination(1, TimeUnit.SECONDS)
     }
@@ -240,10 +319,14 @@ class VideoPipeline(
          * uses. Cameras count either that or the time since boot, which differ
          * by the time the phone has slept.
          */
-        fun monotonicTime(timestamp: Long): Long {
+        fun monotonicTime(timestamp: Long, realtimeTimestamps: Boolean?): Long {
             val monotonic = System.nanoTime()
             val slept = SystemClock.elapsedRealtimeNanos() - monotonic
-            return if (timestamp > monotonic + 5_000_000) timestamp - slept else timestamp
+            return when (realtimeTimestamps) {
+                true -> timestamp - slept
+                false -> timestamp
+                null -> if (timestamp > monotonic + 5_000_000) timestamp - slept else timestamp
+            }
         }
     }
 }
